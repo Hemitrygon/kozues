@@ -29,6 +29,15 @@ rust製の、端末の中で動くTUIファイルマネージャーです。ツ�
 - ネットワークの接続に KDE の `kio-fuse` と systemd の `busctl`、サーバー探しに `avahi-browse`（なくても動きます）を使います。
 - アイコンを出すには [Nerd Font](https://www.nerdfonts.com/) が必要です。ない場合は `--plain` で起動してください。
 
+### フォント
+
+アイコンを出すには、Nerd Font をどれか 1 つ入れて、ターミナルのフォントに選びます。
+
+- [Nerd Fonts のダウンロードページ](https://www.nerdfonts.com/font-downloads)（例：Hack Nerd Font）
+- 日本語の文字の間が空いて見えるときは、日本語に対応した [HackGen](https://github.com/yuru7/HackGen/releases) の **HackGen Console NF** がおすすめです（`HackGen_NF_vX.X.X.zip` の中にあります）。
+
+フォントは `~/.local/share/fonts/` の下に置き、`fc-cache -f` を実行してから、ターミナルの設定でそのフォントを選びます。
+
 ## インストール
 
 > 必要な物のそろえ方から、シェルとの連携・root 権限で開くための設定までの詳しい手順は、[インストールと設定（詳しい手順）](docs/install.md) にあります。
