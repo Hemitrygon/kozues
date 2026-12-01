@@ -141,14 +141,27 @@ pub fn eject(dev: &str) -> Result<String, String> {
         if crate::storage::disk_of(&d.dev).as_deref() != Some(disk.as_str()) {
             continue;
         }
-        udisksctl(&["unmount", "--no-user-interaction", "-b", &d.dev]).map_err(|e| {
-            if e.to_ascii_lowercase().contains("busy") {
-                let at = d.mountpoints.first().map(|m| m.display().to_string()).unwrap_or_default();
-                format!("使用中です（{at}）。ファイルやターミナルを閉じてください")
-            } else {
-                e
+        // btrfs のサブボリュームのように同じ区画が何か所にもマウントされていると、1 回では全て外れないことがあるので、
+        // マウントが残っている間は繰り返す（回数に上限）。
+        for _ in 0..16 {
+            udisksctl(&["unmount", "--no-user-interaction", "-b", &d.dev]).map_err(|e| {
+                if e.to_ascii_lowercase().contains("busy") {
+                    let at = d.mountpoints.first().map(|m| m.display().to_string()).unwrap_or_default();
+                    format!("使用中です（{at}）。ファイルやターミナルを閉じてください")
+                } else {
+                    e
+                }
+            })?;
+            let still = list()?.into_iter().any(|x| x.dev == d.dev && !x.mountpoints.is_empty());
+            if !still {
+                break;
             }
-        })?;
+        }
+    }
+    // まだどこかにマウントが残っていれば、電源は切らない。
+    if let Some(left) = list()?.into_iter().find(|x| crate::storage::disk_of(&x.dev).as_deref() == Some(disk.as_str()) && !x.mountpoints.is_empty()) {
+        let at = left.mountpoints.first().map(|m| m.display().to_string()).unwrap_or_default();
+        return Err(format!("アンマウントできない場所があります（{at}）"));
     }
     let disk_dev = format!("/dev/{disk}");
     udisksctl(&["power-off", "--no-user-interaction", "-b", &disk_dev])
@@ -184,14 +197,14 @@ mod tests {
     #[test]
     fn lsblk() {
         let text = r#"PATH="/dev/sda" LABEL="" MOUNTPOINTS="" RM="1" HOTPLUG="1" TYPE="disk" FSTYPE="" SIZE="7.5G"
-PATH="/dev/sda1" LABEL="USB\x20DRV" MOUNTPOINTS="/run/media/u/USB\x20DRV" RM="1" HOTPLUG="1" TYPE="part" FSTYPE="vfat" SIZE="7.5G"
+PATH="/dev/sda1" LABEL="MY\x20STICK" MOUNTPOINTS="/run/media/u/MY\x20STICK" RM="1" HOTPLUG="1" TYPE="part" FSTYPE="vfat" SIZE="7.5G"
 PATH="/dev/zram0" LABEL="zram0" MOUNTPOINTS="[SWAP]" RM="0" HOTPLUG="0" TYPE="disk" FSTYPE="swap" SIZE="8G"
 PATH="/dev/nvme0n1p3" LABEL="root" MOUNTPOINTS="/home\x0a/" RM="0" HOTPLUG="0" TYPE="part" FSTYPE="btrfs" SIZE="900G"
 PATH="/dev/sdb1" LABEL="" MOUNTPOINTS="" RM="0" HOTPLUG="1" TYPE="part" FSTYPE="exfat" SIZE="64G""#;
         let v = parse_lsblk(text);
         assert_eq!(v.len(), 3, "ディスクそのものとスワップは除く");
-        assert_eq!(v[0].label, "USB DRV");
-        assert_eq!(v[0].mountpoints, vec![PathBuf::from("/run/media/u/USB DRV")]);
+        assert_eq!(v[0].label, "MY STICK");
+        assert_eq!(v[0].mountpoints, vec![PathBuf::from("/run/media/u/MY STICK")]);
         assert!(v[0].removable);
         assert_eq!(v[1].dev, "/dev/sdb1");
         assert!(v[1].mountpoints.is_empty());
