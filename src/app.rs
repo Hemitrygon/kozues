@@ -36,13 +36,16 @@ pub enum ListKind {
     Bookmarks,
     /// 詳しい情報（行は「項目名・値」）。
     Info,
-    /// デバイス（行ごとに、開く場所かマウントする物）。
-    Devices(Vec<DevTarget>),
+    /// デバイス（行ごとに、開く場所かマウントする物と、その /dev の名前・取り外せる物か）。
+    Devices(Vec<DevTarget>, Vec<(String, bool)>),
     /// ファイルを開くアプリ（候補, 開くファイル）。
     Open(Vec<crate::opener::Choice>, PathBuf),
     /// ネットワーク（行ごとの接続先）。
     Network(Vec<crate::network::Place>),
 }
+
+/// デバイスの窓で、KDE Connect の機器の行に付ける印（/dev の名前の代わり）。
+const PHONE_PREFIX: &str = "kdeconnect:";
 
 /// デバイスの窓の 1 行で Enter を押したときの行き先。
 #[derive(Clone)]
@@ -50,6 +53,8 @@ pub enum DevTarget {
     Open(PathBuf),
     /// まだマウントしていない（/dev の名前, 表示の名前）。
     Mount(String, String),
+    /// KDE Connect の機器（ID）。開くときにマウントする。
+    Phone(String),
 }
 
 pub struct ListRow {
@@ -122,6 +127,8 @@ pub enum ConfirmAction {
     Admin(PathBuf),
     /// マウントして開く（/dev の名前）。
     Mount(String),
+    /// 安全に取り外す（/dev の名前）。
+    Eject(String),
 }
 
 /// 名前を短く並べる（3 つまで。「a.txt、b.txt ほか 2 件」）。
@@ -157,6 +164,8 @@ pub enum PromptKind {
     NewDir { at: PathBuf },
     /// ネットワークの接続先の URL。
     Connect,
+    /// 圧縮して作るファイルの名前（`srcs` を、フォルダ `at` の中に）。
+    Compress { srcs: Vec<PathBuf>, at: PathBuf },
 }
 
 impl PromptKind {
@@ -166,6 +175,7 @@ impl PromptKind {
             PromptKind::NewFile { .. } => "新しいファイル",
             PromptKind::NewDir { .. } => "新しいフォルダ",
             PromptKind::Connect => "接続先の URL",
+            PromptKind::Compress { .. } => "圧縮（.zip・.tar.gz など）",
         }
     }
 }
@@ -292,6 +302,18 @@ pub struct App {
     pub preview_on: bool,
     previewer: PreviewWorker,
     preview: Option<(PathBuf, Preview)>,
+    /// 画像を端末に描く道具（起動時に端末へ問い合わせて決める）。
+    pub picker: Option<ratatui_image::picker::Picker>,
+    /// ファイルの中身で探す窓（g）。
+    pub grep: Option<crate::grep::ContentSearch>,
+    /// 中身で検索して移ったときの（ファイル, 行）。プレビューをその行まで送る。
+    grep_line: Option<(PathBuf, usize)>,
+    /// 前に描いたときの（見つかった数, 探している途中か）。変わったら描き直す。
+    grep_seen: (usize, bool, u64),
+    /// 今の画像のプレビュー（描くたびに大きさを合わせる）。
+    pub image_state: std::cell::RefCell<Option<(PathBuf, ratatui_image::protocol::StatefulProtocol)>>,
+    /// 前の画面で画像を描いた場所（変わったら画面全体を描き直して、前の画像を消す）。
+    pub image_drawn: std::cell::RefCell<Option<(PathBuf, ratatui::layout::Rect)>>,
     asked_preview: Option<PathBuf>,
     /// 印を付けた物。
     /// 印を付けた物（値はフォルダかどうか）。
@@ -363,6 +385,11 @@ pub struct App {
     /// このソフトのメモリ・CPU の使用量。
     pub usage: Usage,
     pub show_usage: bool,
+    /// 全ての物理ストレージの使用量（キーの一覧を出しているときだけ測る）。
+    pub disks: Vec<crate::storage::Disk>,
+    /// 裏で測っているストレージの使用量の受け口と、次に測る時刻。
+    disks_rx: Option<crossbeam_channel::Receiver<Vec<crate::storage::Disk>>>,
+    disks_due: Instant,
     /// root 権限で動いているか。
     pub admin: bool,
     /// root 権限で開く頼み（メインのループが受け取って実行する）。
@@ -378,6 +405,8 @@ pub struct App {
     preview_owner: Option<PathBuf>,
     /// マウントの結果を待っているか。
     mount_rx: Option<crossbeam_channel::Receiver<Result<PathBuf, String>>>,
+    /// 取り外しの結果（知らせる文か、エラー）。
+    eject_rx: Option<crossbeam_channel::Receiver<Result<String, String>>>,
     /// ネットワーク：見つかったサーバー（裏で探す）と、接続の結果。
     found_rx: Option<crossbeam_channel::Receiver<Vec<crate::network::Place>>>,
     connect_rx: Option<crossbeam_channel::Receiver<Result<PathBuf, String>>>,
@@ -410,6 +439,12 @@ impl App {
             pending_reveal: None,
             preview_on: cfg.preview,
             previewer: PreviewWorker::new(),
+            picker: None,
+            grep: None,
+            grep_line: None,
+            grep_seen: (0, false, 0),
+            image_state: std::cell::RefCell::new(None),
+            image_drawn: std::cell::RefCell::new(None),
             preview: None,
             asked_preview: None,
             marked: HashMap::new(),
@@ -456,6 +491,9 @@ impl App {
             counts_dirty: true,
             counts_key: (usize::MAX, 0, true),
             usage: Usage::new(),
+            disks: Vec::new(),
+            disks_rx: None,
+            disks_due: Instant::now(),
             show_usage: cfg.show_usage,
             admin: sysinfo::is_root(),
             pending_admin: None,
@@ -465,6 +503,7 @@ impl App {
             last_app: None,
             pending_terminal: None,
             mount_rx: None,
+            eject_rx: None,
             found_rx: None,
             connect_rx: None,
         };
@@ -812,7 +851,11 @@ impl App {
                 self.full_redraw = true;
                 self.flash("再読み込み");
             }
-            Action::ToggleKeys => self.show_keys = !self.show_keys,
+            Action::ToggleKeys => {
+                self.show_keys = !self.show_keys;
+                // 開いたらすぐ測り直す。
+                self.disks_due = Instant::now();
+            }
             Action::Filter => self.start_filter(),
             Action::Search => self.start_search(),
             Action::Mark => self.toggle_mark(),
@@ -831,6 +874,11 @@ impl App {
             Action::Copy => self.set_clipboard(false),
             Action::Cut => self.set_clipboard(true),
             Action::Paste => self.paste(),
+            Action::PasteLink => self.paste_link(),
+            Action::CopyPath => self.copy_path(),
+            Action::Compress => self.start_compress(),
+            Action::Extract => self.extract_here(),
+            Action::Grep => self.start_grep(),
             Action::Rename => self.start_rename(),
             Action::NewFile => self.start_new(false),
             Action::NewDir => self.start_new(true),
@@ -1311,6 +1359,9 @@ impl App {
         if self.search.is_some() {
             return self.search_key(key);
         }
+        if self.grep.is_some() {
+            return self.grep_key(key);
+        }
         if self.filter.is_some() {
             return self.filter_key(key);
         }
@@ -1474,6 +1525,53 @@ impl App {
         }
     }
 
+    // ── 中身で検索（g）─────────────────────────────
+
+    fn start_grep(&mut self) {
+        let Some(folder) = self.current_folder() else { return };
+        let base = self.tree.get(folder).path.clone();
+        self.grep = Some(crate::grep::ContentSearch::new(base, self.search_all));
+        self.grep_seen = (0, false, 0);
+    }
+
+    /// 裏で見つかった物が増えた・探し終わったら true（描き直す）。
+    pub fn tick_grep(&mut self) -> bool {
+        let Some(g) = &self.grep else { return false };
+        let now = (g.count(), g.scanning(), g.files());
+        let changed = now != self.grep_seen;
+        self.grep_seen = now;
+        changed
+    }
+
+    fn grep_key(&mut self, key: KeyEvent) {
+        let Some(g) = self.grep.as_mut() else { return };
+        match key.code {
+            KeyCode::Esc => self.grep = None,
+            KeyCode::Enter => {
+                if let Some((path, line)) = g.selected_hit() {
+                    self.grep = None;
+                    self.preview_on = true;
+                    self.grep_line = Some((path.clone(), line));
+                    self.reveal(path);
+                }
+            }
+            KeyCode::Up => g.move_selection(-1),
+            KeyCode::Down => g.move_selection(1),
+            KeyCode::PageUp => g.move_selection(-10),
+            KeyCode::PageDown => g.move_selection(10),
+            KeyCode::Tab => {
+                g.toggle_all();
+                self.search_all = g.all;
+            }
+            _ => {
+                let mut q = g.query.clone();
+                if edit_text(&mut q, key) {
+                    g.set_query(q);
+                }
+            }
+        }
+    }
+
     /// `path` までツリーを開いて、そこへ移る。途中のフォルダは読み込みを待ちながら進む。
     pub fn reveal(&mut self, path: PathBuf) {
         self.tree.collapse_all();
@@ -1561,8 +1659,17 @@ impl App {
         let mut changed = false;
         let owner = self.selected().map(|id| self.tree.get(id).path.clone());
         if owner != self.preview_owner {
-            self.preview_owner = owner;
             self.preview_scroll = 0;
+            self.preview_owner = owner.clone();
+        }
+        // 中身で検索して移ったときは、見つけた行が上から 4 行目あたりに来るよう送る（同じファイルの別の行でも）。
+        // 移り終わったのに別の物を選んでいれば、捨てる（あとで急に送られないように）。
+        if let Some((p, line)) = self.grep_line.take() {
+            if owner.as_ref() == Some(&p) {
+                self.preview_scroll = line.saturating_sub(4);
+            } else if self.pending_reveal.is_some() {
+                self.grep_line = Some((p, line));
+            }
         }
         while let Ok((p, pv)) = self.previewer.rx.try_recv() {
             if self.asked_preview.as_ref() == Some(&p) {
@@ -1628,11 +1735,15 @@ impl App {
             return;
         }
         let n = paths.len();
-        // 前の切り取りが置き換わるときは知らせる（黙って消えないように）。
-        let replaced = self.clipboard.as_ref().is_some_and(|c| c.cut && (c.paths != paths || !cut));
+        // 前のコピー・切り取りが置き換わるときは知らせる（黙って消えないように）。
+        let note = match &self.clipboard {
+            Some(c) if c.paths != paths || c.cut != cut => {
+                if c.cut { "（前の切り取りは解除）" } else { "（前のコピーは解除）" }
+            }
+            _ => "",
+        };
         self.clipboard = Some(Clip { cut, paths });
         self.marked.clear();
-        let note = if replaced { "（前の切り取りは解除）" } else { "" };
         if cut {
             self.flash(format!("{n} 件切り取りました。移したい場所で v を押すと移動できます{note}"));
         } else {
@@ -1670,6 +1781,81 @@ impl App {
         } else {
             self.submit(Op::Copy { srcs: clip.paths, dest_dir });
         }
+    }
+
+    /// コピー（y・x）した物を指すシンボリックリンクを、今いるフォルダに作る。
+    fn paste_link(&mut self) {
+        let Some(clip) = self.clipboard.clone() else {
+            return self.flash("先に y でリンク先を選んでください");
+        };
+        let Some(folder) = self.target_folder() else { return };
+        let dest_dir = self.tree.get(folder).path.clone();
+        self.submit(Op::Link { srcs: clip.paths, dest_dir });
+    }
+
+    /// 選んだ物（なければカーソルの物）のパスを、デスクトップのクリップボードへ。複数なら 1 行に 1 つ。
+    fn copy_path(&mut self) {
+        let mut paths = self.targets();
+        if paths.is_empty()
+            && let Some(RowKind::Node(id)) = self.rows.get(self.cursor).map(|r| &r.kind)
+        {
+            paths.push(self.tree.get(*id).path.clone());
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let text: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        crate::clipboard::copy(&text.join("\n"), !self.admin);
+        if paths.len() == 1 {
+            let shown = pretty(&text[0], &self.home.to_string_lossy());
+            self.flash(format!("パスをコピー: {shown}"));
+        } else {
+            self.flash(format!("パスをコピー: {} 件", paths.len()));
+        }
+    }
+
+    /// 選んだ物（なければカーソルの物）を圧縮する。名前を聞く（既定は「名前.zip」）。
+    fn start_compress(&mut self) {
+        let srcs = self.targets();
+        if srcs.is_empty() {
+            return;
+        }
+        let Some(mut folder) = self.target_folder() else { return };
+        // 開いているフォルダそのものを圧縮するときは、その中ではなく隣（親）に作る。
+        if srcs.iter().any(|s| crate::fileops::is_inside(&self.tree.get(folder).path, s))
+            && let Some(f) = self.current_folder()
+        {
+            folder = f;
+            if srcs.iter().any(|s| crate::fileops::is_inside(&self.tree.get(folder).path, s))
+                && let Some(p) = self.tree.get(folder).parent
+            {
+                folder = p;
+            }
+        }
+        let at = self.tree.get(folder).path.clone();
+        let base = if srcs.len() == 1 {
+            srcs[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            self.tree.get(folder).name.clone()
+        };
+        let base = if base.is_empty() || base.contains('/') { "圧縮".to_string() } else { base };
+        let cursor = base.chars().count();
+        self.name_input = Some(Prompt {
+            kind: PromptKind::Compress { srcs, at },
+            input: LineInput { text: format!("{base}.zip"), cursor },
+        });
+    }
+
+    /// カーソルの圧縮ファイルを、同じフォルダの中の新しいフォルダへ展開する。
+    fn extract_here(&mut self) {
+        let Some(RowKind::Node(id)) = self.rows.get(self.cursor).map(|r| r.kind.clone()) else { return };
+        let n = self.tree.get(id);
+        if n.is_dir_like() || crate::archive::format_of(&n.path).is_none() {
+            return self.flash("圧縮ファイルではありません（対応: .zip・.tar.gz・.tar.xz・.tar.zst・.tar）");
+        }
+        let Some(dest_dir) = n.path.parent().map(Path::to_path_buf) else { return };
+        let archive = n.path.clone();
+        self.submit(Op::Extract { archive, dest_dir });
     }
 
     fn submit(&mut self, op: Op) {
@@ -1734,6 +1920,14 @@ impl App {
                     }
                     PromptKind::NewFile { at } => self.submit(Op::CreateFile { path: at.join(&name) }),
                     PromptKind::NewDir { at } => self.submit(Op::CreateDir { path: at.join(&name) }),
+                    PromptKind::Compress { srcs, at } => {
+                        if crate::archive::format_of(Path::new(&name)).is_none() {
+                            self.flash("形式が分かりません（対応: .zip・.tar.gz・.tar.xz・.tar.zst・.tar）");
+                            self.name_input = Some(Prompt { kind: PromptKind::Compress { srcs, at }, input: p.input });
+                            return;
+                        }
+                        self.submit(Op::Compress { srcs, dest: at.join(&name) });
+                    }
                     PromptKind::Connect => {}
                 }
             }
@@ -1776,6 +1970,7 @@ impl App {
                     ConfirmAction::Then(next) => self.confirm = Some(*next),
                     ConfirmAction::Admin(p) => self.pending_admin = Some(p),
                     ConfirmAction::Mount(dev) => self.start_mount(dev),
+                    ConfirmAction::Eject(dev) => self.start_eject(dev),
                     ConfirmAction::Undo => {
                         if let Some(u) = self.undo_stack.pop() {
                             self.submit(Op::Undo(u));
@@ -2018,6 +2213,31 @@ impl App {
             KeyCode::Char('i') if matches!(l.kind, ListKind::Info) => self.list = None,
             // 詳しい情報の窓は、閉じるほかに動きはない。
             _ if matches!(l.kind, ListKind::Info) => {}
+            // デバイス：u で安全に取り外す（確認あり）。
+            KeyCode::Char('u') if n > 0 && matches!(l.kind, ListKind::Devices(..)) => {
+                let ListKind::Devices(_, devs) = &l.kind else { return };
+                let (dev, removable) = devs[l.selected.min(n - 1)].clone();
+                let name = l.rows[l.selected.min(n - 1)].title.clone();
+                if !removable {
+                    return self.flash("内蔵のストレージは取り外せません");
+                }
+                if self.admin {
+                    return self.flash("root 権限では読み取りのみ");
+                }
+                self.list = None;
+                let phone = dev.starts_with(PHONE_PREFIX);
+                self.confirm = Some(Confirm {
+                    title: "安全に取り外す",
+                    detail: if phone { name } else { format!("{name}（{dev}）") },
+                    action: ConfirmAction::Eject(dev),
+                    danger: false,
+                    note: Some(if phone {
+                        "スマホのファイルのマウントを外す"
+                    } else {
+                        "同じディスクの全ての区画をアンマウントして電源を切る"
+                    }),
+                });
+            }
             KeyCode::Up | KeyCode::Char('t') if n > 0 => l.selected = (l.selected + n - 1) % n,
             KeyCode::Down | KeyCode::Char('d') if n > 0 => l.selected = (l.selected + 1) % n,
             // ゴミ箱：m で選択、A で全て選択（全て選んであれば全て解除）。
@@ -2082,7 +2302,7 @@ impl App {
                         self.list = None;
                         self.launch(c, p);
                     }
-                    ListKind::Devices(targets) => {
+                    ListKind::Devices(targets, _) => {
                         let t = targets[i].clone();
                         self.list = None;
                         self.open_device(t);
@@ -2256,6 +2476,7 @@ impl App {
         }
         match self.preview_of(&n.path) {
             Some(Preview::Text { lines, .. }) => lines.len(),
+            Some(Preview::Archive { entries, .. }) => entries.len(),
             _ => 0,
         }
     }
@@ -2267,8 +2488,12 @@ impl App {
         }
         // 見出しの 2 行を除いた高さ。
         let room = self.preview_height.saturating_sub(2).max(1);
-        let step = (room / 2).max(1);
-        let max = self.preview_len().saturating_sub(room);
+        // フォルダ（ls の形）は 1 列ずつ、テキストは半ページずつ。
+        let dir = self.selected().is_some_and(|id| self.tree.get(id).is_dir_like());
+        let step = if dir { room.saturating_sub(1).max(1) } else { (room / 2).max(1) };
+        // フォルダは列の頭まで送れるように（最後の列が見られるように）。
+        let len = self.preview_len();
+        let max = if dir { if len > step { ((len - 1) / step) * step } else { 0 } } else { len.saturating_sub(room) };
         self.preview_scroll = if down { (self.preview_scroll + step).min(max) } else { self.preview_scroll.saturating_sub(step) };
     }
 
@@ -2282,8 +2507,10 @@ impl App {
             Err(e) => return self.flash(format!("デバイスを読み込めません: {e}")),
         };
         let ext: Vec<_> = devs.into_iter().filter(|d| d.removable).collect();
-        match ext.len() {
+        let phones = if self.admin { Vec::new() } else { crate::kdeconnect::list() };
+        match ext.len() + phones.len() {
             0 => self.flash("外部ストレージはありません"),
+            1 if !phones.is_empty() => self.open_device(DevTarget::Phone(phones[0].id.clone())),
             1 => {
                 let d = &ext[0];
                 let t = match d.mountpoints.first() {
@@ -2305,14 +2532,24 @@ impl App {
         let home = self.home.to_string_lossy().into_owned();
         // (名前, 場所, そのほか, 行き先)。場所の列の幅をそろえる。
         let mut items = Vec::new();
+        let mut devs_of_rows = Vec::new();
         for d in devs.iter().filter(|d| d.removable || !only_removable) {
             let kind = if d.removable { "外部" } else { "内蔵" };
             let info = format!("{kind} · {} · {} · {}", d.size, d.fstype, d.dev);
             if d.mountpoints.is_empty() {
                 items.push((d.name(), "未マウント".to_string(), info.clone(), DevTarget::Mount(d.dev.clone(), d.name())));
+                devs_of_rows.push((d.dev.clone(), d.removable));
             }
             for m in &d.mountpoints {
                 items.push((d.name(), pretty(&m.to_string_lossy(), &home), info.clone(), DevTarget::Open(m.clone())));
+                devs_of_rows.push((d.dev.clone(), d.removable));
+            }
+        }
+        // KDE Connect でつないでいるスマホなど（root 権限では出さない）。
+        if !self.admin {
+            for p in crate::kdeconnect::list() {
+                items.push((p.name.clone(), "スマホ".to_string(), "KDE Connect".to_string(), DevTarget::Phone(p.id.clone())));
+                devs_of_rows.push((format!("{}{}", PHONE_PREFIX, p.id), true));
             }
         }
         use unicode_width::UnicodeWidthStr;
@@ -2324,7 +2561,7 @@ impl App {
             rows.push(ListRow { title: name, detail: format!("{place}{pad}   {info}") });
             targets.push(t);
         }
-        self.list = Some(ListView { kind: ListKind::Devices(targets), rows, selected: 0, offset: 0, picked: HashSet::new() });
+        self.list = Some(ListView { kind: ListKind::Devices(targets, devs_of_rows), rows, selected: 0, offset: 0, picked: HashSet::new() });
     }
 
     fn open_device(&mut self, t: DevTarget) {
@@ -2333,6 +2570,17 @@ impl App {
                 let shown = pretty(&p.to_string_lossy(), &self.home.to_string_lossy());
                 self.go_to_path(p);
                 self.flash(format!("移動: {shown}"));
+            }
+            DevTarget::Phone(id) => {
+                if self.eject_rx.is_some() || self.mount_rx.is_some() {
+                    return self.flash("ほかの取り外し・マウントの途中です");
+                }
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::kdeconnect::mount(&id));
+                });
+                self.mount_rx = Some(rx);
+                self.flash("スマホにつないでいます…");
             }
             DevTarget::Mount(dev, name) => {
                 self.confirm = Some(Confirm {
@@ -2348,12 +2596,62 @@ impl App {
 
     /// 裏のスレッドでマウントする（終わるまで画面を止めない）。
     fn start_mount(&mut self, dev: String) {
+        if self.eject_rx.is_some() || self.mount_rx.is_some() {
+            return self.flash("ほかの取り外し・マウントの途中です");
+        }
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
             let _ = tx.send(crate::devices::mount(&dev));
         });
         self.mount_rx = Some(rx);
         self.flash("マウント中…");
+    }
+
+    /// 裏のスレッドで取り外す。今いる場所がそのディスクの中なら、先にホームへ移る。
+    fn start_eject(&mut self, dev: String) {
+        if self.eject_rx.is_some() || self.mount_rx.is_some() {
+            return self.flash("ほかの取り外し・マウントの途中です");
+        }
+        // KDE Connect の機器は、マウントを外すだけ。
+        if let Some(id) = dev.strip_prefix(PHONE_PREFIX) {
+            let home = self.home.clone();
+            if self.tree.get(self.tree.root).path.to_string_lossy().contains(id) {
+                self.go_to_path(home);
+            }
+            let id = id.to_string();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::kdeconnect::unmount(&id).map(|_| "スマホのファイルを閉じました".to_string()));
+            });
+            self.eject_rx = Some(rx);
+            return self.flash("取り外しの準備中…");
+        }
+        let disk = crate::storage::disk_of(&dev);
+        let mounts: Vec<PathBuf> = crate::devices::list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| disk.is_some() && crate::storage::disk_of(&d.dev) == disk)
+            .flat_map(|d| d.mountpoints)
+            .collect();
+        let root = self.tree.get(self.tree.root).path.clone();
+        if mounts.iter().any(|m| root.starts_with(m)) {
+            let home = self.home.clone();
+            self.go_to_path(home);
+        }
+        // 分割のもう一方の区画がそのディスクの中なら閉じる（開いたままだと使用中で外せない）。
+        if self.other.as_ref().and_then(|o| o.tree.as_ref()).is_some_and(|t| mounts.iter().any(|m| t.get(t.root).path.starts_with(m))) {
+            self.other = None;
+        }
+        // このソフト自身の今いる場所（起動した場所）がそのディスクの中なら、ホームへ移す。
+        if std::env::current_dir().is_ok_and(|c| mounts.iter().any(|m| c.starts_with(m))) {
+            let _ = std::env::set_current_dir(&self.home);
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::devices::eject(&dev).map(|disk| format!("取り外しました。{disk} を安全に抜けます")));
+        });
+        self.eject_rx = Some(rx);
+        self.flash("取り外しの準備中…");
     }
 
     // ── ネットワーク（N）────────────────────────────
@@ -2480,8 +2778,31 @@ impl App {
 
     /// マウントの結果を受け取る。描き直しが要れば true。
     pub fn update_mount(&mut self) -> bool {
+        use crossbeam_channel::TryRecvError;
+        if let Some(rx) = &self.eject_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.eject_rx = None;
+                    match res {
+                        Ok(msg) => self.flash(msg),
+                        Err(e) => self.flash(format!("取り外せません: {e}")),
+                    }
+                    return true;
+                }
+                // 裏のスレッドが送らずに終わった。
+                Err(TryRecvError::Disconnected) => self.eject_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let Some(rx) = &self.mount_rx else { return false };
-        let Ok(res) = rx.try_recv() else { return false };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Disconnected) => {
+                self.mount_rx = None;
+                return false;
+            }
+            Err(TryRecvError::Empty) => return false,
+        };
         self.mount_rx = None;
         match res {
             Ok(p) => self.open_device(DevTarget::Open(p)),
@@ -2624,7 +2945,33 @@ impl App {
             self.trims_left = self.trims_left.saturating_sub(1);
             self.trim_at = (self.trims_left > 0).then(|| Instant::now() + Duration::from_millis(1500));
         }
-        self.show_usage && self.usage.tick()
+        // メインのストレージの使用量は名前の帯に出すので、show_usage が切れていても測る。
+        let disk_before = self.usage.disk;
+        let changed = self.usage.tick();
+        let mut redraw = (changed && self.show_usage) || self.usage.disk != disk_before;
+        // 全てのストレージの使用量は、キーの一覧を出している間だけ、2 秒ごとに裏で測る
+        // （応えないディスクがあっても画面を止めないように）。
+        if let Some(rx) = &self.disks_rx {
+            match rx.try_recv() {
+                Ok(d) => {
+                    self.disks_rx = None;
+                    if d != self.disks {
+                        self.disks = d;
+                        redraw = true;
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.disks_rx = None,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        } else if self.show_keys && Instant::now() >= self.disks_due {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::storage::disks());
+            });
+            self.disks_rx = Some(rx);
+            self.disks_due = Instant::now() + Duration::from_secs(2);
+        }
+        redraw
     }
 
     // ── 詳しい情報（i）─────────────────────────────
@@ -2819,6 +3166,9 @@ pub fn edits(a: Action) -> bool {
             | Action::OpenTrash
             | Action::Shell
             | Action::AddBookmark
+            | Action::PasteLink
+            | Action::Compress
+            | Action::Extract
     )
 }
 

@@ -8,20 +8,8 @@ use serde::Deserialize;
 
 use crate::sort::{SortKey, SortSpec};
 
-/// 設定ファイルの例（README などに載せる用）。
-pub const SAMPLE: &str = r#"# kozues の設定（~/.config/kozues/config.toml）
-# 書かなかった項目は既定の値になる。
-
-icons = "nerd"          # "nerd"（Nerd Font のアイコン）か "plain"（アイコンなし）
-show_hidden = false     # 隠しファイルを最初から出すか
-sort = "name"           # "name"・"size"・"modified"・"extension"
-sort_reverse = false    # 逆順にするか
-dirs_first = true       # フォルダを先に並べるか
-show_keys = true        # 画面の下にキーの一覧を出すか
-preview = false         # 右のプレビューを最初から出すか
-follow_shell = true     # ターミナルから戻ったとき、ターミナルで最後にいた場所へツリーを移すか
-show_usage = true       # 上の帯の右に、このソフトのメモリと CPU の使用量を出すか
-"#;
+/// 設定ファイルの例（`--sample-config` で出す。ビルドのとき build.rs が、設定ファイルがなければこれで作る）。
+pub const SAMPLE: &str = include_str!("../config.sample.toml");
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]

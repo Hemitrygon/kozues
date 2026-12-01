@@ -61,13 +61,23 @@ mod pal {
     pub const USAGE: Color = Color::Rgb(187, 154, 247);
     /// キーの一覧の説明（読みやすいよう、META より明るく）。
     pub const HELP_TEXT: Color = Color::Rgb(169, 177, 214);
+    /// ヘルプ・プレビュー・上下分割の仕切りの線（枝より少し明るく）。
+    pub const DIVIDER: Color = Color::Rgb(112, 122, 168);
+    /// ヘルプのキーの札（地と字）・説明・見出し（目に優しいよう控えめに）。
+    pub const KEYCAP_BG: Color = Color::Rgb(44, 49, 72);
+    pub const KEYCAP_FG: Color = Color::Rgb(200, 210, 240);
+    pub const HELP_DESC: Color = Color::Rgb(140, 147, 178);
+    pub const HELP_HEAD: Color = Color::Rgb(190, 165, 120);
+    /// ツリーの日時：1 時間以内・1 週間以内（それより古い物は META）。
+    pub const DATE_NEW: Color = Color::Rgb(125, 207, 255);
+    pub const DATE_WEEK: Color = Color::Rgb(134, 142, 176);
 }
 
 const SIZE_W: usize = 9;
 /// 今いるフォルダの外の行を、どれだけ暗くするか（0〜1）。
 const DIM_ROW: f32 = 0.55;
-/// 日時の欄（「26-12-01 02:54」）。
-const DATE_W: usize = 14;
+/// 日時の欄（「2 分前」「11 か月前」）。
+const DATE_W: usize = 9;
 /// 権限の欄（「755」「1777」）。
 const PERM_W: usize = 4;
 
@@ -80,7 +90,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             ListKind::Trash(_) => FOOTER_TRASH,
             ListKind::Bookmarks => FOOTER_BOOKMARKS,
             ListKind::Info => FOOTER_INFO,
-            ListKind::Devices(_) => FOOTER_DEVICES,
+            ListKind::Devices(..) => FOOTER_DEVICES,
             ListKind::Network(_) => FOOTER_NETWORK,
             ListKind::Open(..) => FOOTER_OPEN,
         }
@@ -88,6 +98,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         FOOTER_PROMPT
     } else if app.search.is_some() {
         FOOTER_SEARCH
+    } else if app.grep.is_some() {
+        crate::keymap::FOOTER_GREP
     } else if app.filter.is_some() {
         FOOTER_FILTER
     } else {
@@ -95,9 +107,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     let width = frame.area().width as usize;
     let keys = match (app.show_keys, items.is_empty()) {
+        // 確認（ゴミ箱へ など）のキーは、キーの一覧を閉じていても出す（答え方が分かるように）。
+        (false, _) if app.confirm.is_some() => key_lines(items, width),
         (false, _) => Vec::new(),
         // ふだんは、分類ごとの表。
-        (true, true) => help_grid(HELP_GROUPS, width, app.admin),
+        (true, true) => {
+            let mut l = help_grid(HELP_GROUPS, width, app.admin);
+            l.extend(storage_lines(&app.disks, width));
+            l
+        }
         (true, false) => key_lines(items, width),
     };
     // タブが 2 つ以上のときだけ、上にタブの行（名前と下の線）を出す。
@@ -146,7 +164,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let mark = if app.active_top { " ▲ " } else { " ▼ " };
         let line = Line::from(vec![
             Span::styled(mark, Style::new().fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled("─".repeat(w.saturating_sub(3)), Style::new().fg(pal::BRANCH[0])),
+            Span::styled("─".repeat(w.saturating_sub(3)), Style::new().fg(pal::DIVIDER)),
         ]);
         frame.render_widget(Paragraph::new(line), sep);
         // 控えの区画を、一時的に入れ替えて描く（横すべりは動かさず、目指す位置にそろえる）。
@@ -159,13 +177,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         app.drawing_inactive = false;
         app.swap_pane();
     }
+    let had_image = app.image_drawn.borrow_mut().take();
     if let Some(p) = preview_area {
         app.preview_height = p.height as usize;
         draw_preview(frame, app, p);
     }
+    // 画像が消えた・別の画像になった・場所や大きさが変わったときは、端末に残った前の画像を消すため、画面全体を描き直す。
+    if had_image.is_some() && *app.image_drawn.borrow() != had_image {
+        app.full_redraw = true;
+    }
+    // 画像を出していないときは、縮めた画像の写しを放す。
+    if app.image_drawn.borrow().is_none() {
+        app.image_state.borrow_mut().take();
+    }
     draw_footer(frame, app, footer);
     if app.search.is_some() {
         draw_search(frame, app, body);
+    }
+    if app.grep.is_some() {
+        draw_grep(frame, app, body);
     }
     if app.list.is_some() {
         draw_list(frame, app, body);
@@ -180,7 +210,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
 fn draw_header(frame: &mut Frame, app: &App, focus: &Focus, area: Rect, with_brand: bool) {
     let width = area.width as usize;
     // タブがあるときは、名前の帯はタブの行に出すので、ここには出さない。
-    let mut spans: Vec<Span<'static>> = if with_brand { vec![brand(), Span::raw(" ")] } else { vec![Span::raw(" ")] };
+    let mut spans: Vec<Span<'static>> = if with_brand {
+        let mut v = brand(app.usage.disk);
+        v.push(Span::raw(" "));
+        v
+    } else { vec![Span::raw(" ")] };
     if app.admin {
         spans.push(Span::styled(" root 権限 ", Style::new().bg(pal::ERROR).fg(pal::BADGE_FG).add_modifier(Modifier::BOLD)));
         spans.push(Span::raw(" "));
@@ -369,6 +403,8 @@ fn render_row(
 
     let mut name_spans: Vec<Span<'static>> = Vec::new();
     let mut right = String::new();
+    // 日時（「2 分前」の形）と、その色（新しいほど明るい）。
+    let mut date: Option<(String, Color)> = None;
     match row.kind {
         RowKind::Node(_) => {
             let is_dir = node.is_dir_like();
@@ -429,9 +465,11 @@ fn render_row(
                 right.push_str("  ");
                 right.push_str(&pad_left(&format!("{:o}", node.mode & 0o7777), PERM_W));
                 right.push_str("  ");
-                right.push_str(&pad_left(&date_text(node.modified), DATE_W));
+                let (text, color) = relative_date(node.modified, SystemTime::now());
+                date = Some((format!("{}  ", pad_left(&text, DATE_W)), color));
+            } else {
+                right.push_str("  ");
             }
-            right.push_str("  ");
         }
         RowKind::Loading(_) | RowKind::Empty(_) | RowKind::Error(_) => {
             let bs = branch_style(depth - 1);
@@ -497,12 +535,13 @@ fn render_row(
     let sw = spans_width(&summary);
 
     // 名前が右の欄にかぶらないように切り詰める。
-    let room = width.saturating_sub(2 + sw + right.width() + 1);
+    let date_w = date.as_ref().map_or(0, |(t, _)| t.width());
+    let room = width.saturating_sub(2 + sw + right.width() + date_w + 1);
     let content = clip_right(content, room);
     let used = 2 + spans_width(&content);
     spans.extend(content);
     if !right.is_empty() {
-        spans.push(Span::raw(" ".repeat(width.saturating_sub(used + sw + right.width()))));
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used + sw + right.width() + date_w))));
         spans.extend(summary);
     } else if !summary.is_empty() {
         spans.push(Span::raw(" ".repeat(width.saturating_sub(used + sw))));
@@ -511,6 +550,10 @@ fn render_row(
     if !right.is_empty() {
         let meta = if selected { pal::SEL_META } else { pal::META };
         spans.push(Span::styled(right, tint(Style::new().fg(meta))));
+    }
+    if let Some((text, color)) = date {
+        let color = if selected { pal::SEL_META } else { color };
+        spans.push(Span::styled(text, tint(Style::new().fg(color))));
     }
 
     let mut line = Line::from(spans);
@@ -678,7 +721,8 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 // ── 下のキーの一覧 ──────────────────────────────
 
 /// ふだんのキーの一覧：分類を横に並べ、その中を縦に並べる（キーと説明の位置をそろえる）。
-/// 幅が足りなければ、分類を次の段へ送る。`admin`（root 権限）のときは、ファイルを変えるキーを出さない。
+/// 幅に余裕があれば、分類を何列かに分けて行の数を減らす（ツリーの欄を広く取るため）。
+/// どう分けても入らなければ、分類を次の段へ送る。`admin`（root 権限）のときは、ファイルを変えるキーを出さない。
 fn help_grid(groups: &[(&str, &[(&str, &str)])], width: usize, admin: bool) -> Vec<Line<'static>> {
     const HIDE_ADMIN: &[&str] = &["T", "B", "N"];
     let groups: Vec<(&str, Vec<(&str, &str)>)> = groups
@@ -686,50 +730,92 @@ fn help_grid(groups: &[(&str, &[(&str, &str)])], width: usize, admin: bool) -> V
         .filter(|(name, _)| !(admin && *name == "ファイル"))
         .map(|(name, items)| (*name, items.iter().copied().filter(|(k, _)| !(admin && HIDE_ADMIN.contains(k))).collect()))
         .collect();
-    let key_st = Style::new().fg(pal::ACCENT).add_modifier(Modifier::BOLD);
-    let desc_st = Style::new().fg(pal::HELP_TEXT);
-    let head_st = Style::new().fg(pal::TAB).add_modifier(Modifier::BOLD);
-    let kw = groups.iter().flat_map(|(_, it)| it.iter().map(|(k, _)| k.width())).max().unwrap_or(0);
-    // 分類ごとの列の幅（キー＋空白＋いちばん長い説明＋間）。
-    let col_w = |items: &[(&str, &str)]| kw + 1 + items.iter().map(|(_, d)| d.width()).max().unwrap_or(0) + 4;
-    let mut lines = vec![Line::styled("─".repeat(width), Style::new().fg(pal::BRANCH[0]))];
+    let mut lines = vec![Line::styled("─".repeat(width), Style::new().fg(pal::DIVIDER))];
+    let n = groups.len();
+    // 分類 i..i+k を 1 段に並べて入る、いちばん少ない行の数（どう分けても入らなければ None）。
+    let band_rows = |i: usize, k: usize| -> Option<usize> {
+        let longest = groups[i..i + k].iter().map(|(_, it)| it.len()).max().unwrap_or(0).max(1);
+        (1..=longest).find(|&rows| groups[i..i + k].iter().map(|(name, it)| group_width(name, it, rows)).sum::<usize>() < width)
+    };
+    // 段の分け方を、全体の行の数がいちばん少なくなるように選ぶ（分類は 4 つほどなので、全て試す）。
+    // best[i] = 分類 i から後ろの（行の数, 最初の段に入れる分類の数, その段の行の数）。
+    let mut best: Vec<(usize, usize, usize)> = vec![(0, 0, 0); n + 1];
+    for i in (0..n).rev() {
+        let mut pick = None;
+        for k in 1..=n - i {
+            let rows = match band_rows(i, k) {
+                Some(r) => r,
+                // 1 つでも入らなければ、1 列のまま出す（右は切れる）。
+                None if k == 1 => groups[i].1.len(),
+                None => break,
+            };
+            let total = 1 + rows + best[i + k].0;
+            if pick.is_none_or(|(t, _, _)| total < t) {
+                pick = Some((total, k, rows));
+            }
+        }
+        best[i] = pick.unwrap_or((0, 1, 0));
+    }
     let mut i = 0;
-    while i < groups.len() {
-        // この段に入る分類。
-        let mut band = vec![i];
-        let mut used = 1 + col_w(&groups[i].1);
-        while i + band.len() < groups.len() {
-            let w = col_w(&groups[i + band.len()].1);
-            if used + w > width {
-                break;
-            }
-            used += w;
-            band.push(i + band.len());
-        }
-        let rows = band.iter().map(|&g| groups[g].1.len()).max().unwrap_or(0);
-        let mut head = vec![Span::raw(" ")];
-        for &g in &band {
-            let w = col_w(&groups[g].1);
-            head.push(Span::styled(pad_to(groups[g].0, w), head_st));
-        }
-        lines.push(Line::from(head));
-        for r in 0..rows {
-            let mut spans = vec![Span::raw(" ")];
-            for &g in &band {
-                let w = col_w(&groups[g].1);
-                match groups[g].1.get(r) {
-                    Some((k, d)) => {
-                        spans.push(Span::styled(pad_to(k, kw + 1), key_st));
-                        spans.push(Span::styled(pad_to(d, w - kw - 1), desc_st));
-                    }
-                    None => spans.push(Span::raw(" ".repeat(w))),
-                }
-            }
-            lines.push(Line::from(spans));
-        }
-        i += band.len();
+    while i < n {
+        let (_, k, rows) = best[i];
+        let band: Vec<(&str, &[(&str, &str)])> = groups[i..i + k].iter().map(|(name, it)| (*name, it.as_slice())).collect();
+        lines.extend(help_band(&band, rows));
+        i += k;
     }
     lines
+}
+
+/// 1 列の幅（キー＋空白＋いちばん長い説明＋間）。
+fn help_col_width(items: &[(&str, &str)]) -> usize {
+    // 札（キーの前後に 1 つずつ空ける）＋空白＋いちばん長い説明＋間。
+    let kw = items.iter().map(|(k, _)| k.width()).max().unwrap_or(0);
+    kw + 2 + 1 + items.iter().map(|(_, d)| d.width()).max().unwrap_or(0) + 3
+}
+
+/// 分類を `rows` 行ずつの列に分けたときの幅（見出しより狭くはしない）。
+fn group_width(name: &str, items: &[(&str, &str)], rows: usize) -> usize {
+    let w: usize = items.chunks(rows.max(1)).map(help_col_width).sum();
+    w.max(name.width() + 4)
+}
+
+/// 分類を並べた 1 段：見出しの行と、`rows` 行のキー。
+fn help_band(band: &[(&str, &[(&str, &str)])], rows: usize) -> Vec<Line<'static>> {
+    // キーは小さな札（キーキャップ風）に。色は控えめに。
+    let key_st = Style::new().bg(pal::KEYCAP_BG).fg(pal::KEYCAP_FG);
+    let desc_st = Style::new().fg(pal::HELP_DESC);
+    let head_st = Style::new().fg(pal::HELP_HEAD);
+    let mut head = vec![Span::raw(" ")];
+    let mut body: Vec<Vec<Span<'static>>> = (0..rows).map(|_| vec![Span::raw(" ")]).collect();
+    for (name, items) in band {
+        let gw = group_width(name, items, rows);
+        head.push(Span::styled(pad_to(name, gw), head_st));
+        let mut used = 0;
+        for chunk in items.chunks(rows.max(1)) {
+            let cw = help_col_width(chunk);
+            let kw = chunk.iter().map(|(k, _)| k.width()).max().unwrap_or(0);
+            for (r, line) in body.iter_mut().enumerate() {
+                match chunk.get(r) {
+                    Some((k, d)) => {
+                        line.push(Span::styled(format!(" {k} "), key_st));
+                        line.push(Span::raw(" ".repeat(kw - k.width() + 1)));
+                        line.push(Span::styled(pad_to(d, cw - kw - 3), desc_st));
+                    }
+                    None => line.push(Span::raw(" ".repeat(cw))),
+                }
+            }
+            used += cw;
+        }
+        // 見出しのほうが広いときの残り。
+        if gw > used {
+            for line in body.iter_mut() {
+                line.push(Span::raw(" ".repeat(gw - used)));
+            }
+        }
+    }
+    let mut out = vec![Line::from(head)];
+    out.extend(body.into_iter().map(Line::from));
+    out
 }
 
 /// キーの一覧を、幅に合わせて折り返した行にする。
@@ -762,9 +848,70 @@ fn key_lines(items: &[(&str, &str)], width: usize) -> Vec<Line<'static>> {
 
 // ── 一番上：名前とタブ ──────────────────────────────
 
-/// 名前の帯（「kozues」）。
-fn brand() -> Span<'static> {
-    Span::styled(" \u{f0645} kozues ", Style::new().bg(pal::ACCENT).fg(pal::BADGE_FG).add_modifier(Modifier::BOLD))
+/// 名前の帯（「kozues」）。右端の円グラフのアイコン（8 段階）で、メインのストレージの使用量を表す。
+fn brand(disk: Option<(u64, u64)>) -> Vec<Span<'static>> {
+    let mut text = String::from(" \u{f0645} kozues ");
+    if let Some((used, total)) = disk.filter(|d| d.1 > 0) {
+        text.push(pie(used as f64 / total as f64));
+        text.push(' ');
+    }
+    vec![Span::styled(text, Style::new().bg(pal::ACCENT).fg(pal::BADGE_FG).add_modifier(Modifier::BOLD))]
+}
+
+/// 割合（0〜1）を円グラフのアイコン（Nerd Font の circle_slice_1〜8）に。少しでも使っていれば 1 段目から。
+fn pie(frac: f64) -> char {
+    let step = ((frac * 8.0).round() as u32).clamp(1, 8);
+    char::from_u32(0xF0A9E + step - 1).unwrap_or('●')
+}
+
+/// キーの一覧の下に出す、全ての物理ストレージの使用量。横に並べ、幅が足りなければ次の段へ。
+fn storage_lines(disks: &[crate::storage::Disk], width: usize) -> Vec<Line<'static>> {
+    if disks.is_empty() {
+        return Vec::new();
+    }
+    const BAR: usize = 8;
+    const GAP: usize = 4;
+    let head_st = Style::new().fg(pal::HELP_HEAD);
+    let head = "ストレージ";
+    // 見出しは 1 行、中身は次の行から（ほかの分類と同じ形）。
+    let lead = 1;
+    let items: Vec<Vec<Span<'static>>> = disks
+        .iter()
+        .map(|d| {
+            let label = if d.model.is_empty() { d.name.clone() } else { d.model.clone() };
+            let pct = if d.total > 0 { (d.used as f64 * 100.0 / d.total as f64).round() as usize } else { 0 };
+            let filled = (pct * BAR / 100).min(BAR);
+            vec![
+                Span::styled(format!("{} ", d.kind.icon()), Style::new().fg(pal::ACCENT)),
+                Span::styled(format!("{label} "), Style::new().fg(pal::HELP_TEXT)),
+                Span::styled("━".repeat(filled), Style::new().fg(pal::ACCENT)),
+                Span::styled("━".repeat(BAR - filled), Style::new().fg(pal::BRANCH[0])),
+                Span::styled(format!(" {pct}% "), Style::new().fg(pal::SEL_FILE)),
+                Span::styled(format!("{} / {}", human_size(d.used), human_size(d.total)), Style::new().fg(pal::META)),
+            ]
+        })
+        .collect();
+    let mut lines = vec![Line::from(vec![Span::raw(" "), Span::styled(head, head_st)])];
+    let mut cur: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut w = lead;
+    let mut first = true;
+    for item in items {
+        let iw = spans_width(&item);
+        if !first && w + GAP + iw > width {
+            lines.push(Line::from(std::mem::replace(&mut cur, vec![Span::raw(" ".repeat(lead))])));
+            w = lead;
+            first = true;
+        }
+        if !first {
+            cur.push(Span::raw(" ".repeat(GAP)));
+            w += GAP;
+        }
+        w += iw;
+        cur.extend(item);
+        first = false;
+    }
+    lines.push(Line::from(clip_right(cur, width)));
+    lines
 }
 
 /// タブが 2 つ以上のとき：1 行目に名前の帯とタブの名前、2 行目にタブの下の線。
@@ -772,9 +919,9 @@ fn brand() -> Span<'static> {
 fn draw_top(frame: &mut Frame, app: &App, top: Rect, rule: Rect) {
     let width = top.width as usize;
     let line_st = Style::new().fg(pal::META);
-    let b = brand();
-    let lead = b.content.width() + 3;
-    let mut row1: Vec<Span<'static>> = vec![b, Span::raw("   ")];
+    let mut row1 = brand(app.usage.disk);
+    let lead = spans_width(&row1) + 3;
+    row1.push(Span::raw("   "));
     let mut row2: Vec<Span<'static>> = vec![Span::raw(" ".repeat(lead))];
     for (i, name) in app.tab_labels().iter().enumerate() {
         let active = i == app.active_tab;
@@ -816,7 +963,7 @@ fn draw_list(frame: &mut Frame, app: &mut App, body: Rect) {
         ListKind::Trash(_) => ("\u{f1f8}", "ゴミ箱", "ゴミ箱は空です"),
         ListKind::Bookmarks => ("\u{f02e}", "ブックマーク", "ブックマークはありません（B で追加）"),
         ListKind::Info => ("\u{f05a}", "詳しい情報", ""),
-        ListKind::Devices(_) => ("\u{f02ca}", "デバイス", "デバイスはありません"),
+        ListKind::Devices(..) => ("\u{f02ca}", "デバイス", "デバイスはありません"),
         ListKind::Network(_) => ("\u{f0318}", "ネットワーク", "接続先はありません（a で追加）"),
         ListKind::Open(..) => ("\u{f08e}", "開くアプリ", ""),
     };
@@ -921,10 +1068,88 @@ fn highlight_spans(text: &str, idx: &[usize], base: Style) -> Vec<Span<'static>>
 
 // ── プレビュー ──────────────────────────────────
 
+/// フォルダの中身を ls の形に並べる：上から下へ並べ、下まで来たら右の列へ。
+/// 列の数が少なくて済むよう、なるべく少ない行の数で幅に収める（高さ `room` まで）。
+/// 入りきらなければ、`skip`（[・] で送った項目の数。列の頭にそろえる）から出し、最後の行に前後の残りの数を出す。
+/// `widths` はそれぞれの項目の幅。項目の中身（`cell`）は、画面に出す物だけ作る（数万件のフォルダでも重くならないように）。
+fn ls_grid(widths: &[usize], cell: impl Fn(usize) -> Vec<Span<'static>>, width: usize, room: usize, skip: usize, dim: Style) -> Vec<Line<'static>> {
+    const GAP: usize = 3;
+    let n = widths.len();
+    if n == 0 || room == 0 || width < 2 {
+        return Vec::new();
+    }
+    // 左に 1 つ空けるので、その残り。最後の列の後ろの間は要らない。
+    let avail = width - 1 + GAP;
+    let col_w = |start: usize, rows: usize| widths[start..(start + rows).min(n)].iter().max().copied().unwrap_or(0) + GAP;
+    let fits = |rows: usize| {
+        // 列の数が多すぎれば、全部を測らずに入らないと分かる。
+        if n.div_ceil(rows) > avail / (GAP + 1) {
+            return false;
+        }
+        let mut used = 0;
+        let mut i = 0;
+        while i < n {
+            used += col_w(i, rows);
+            if used > avail {
+                return false;
+            }
+            i += rows;
+        }
+        true
+    };
+    let (rows, start) = match (1..=room).find(|&r| fits(r)) {
+        Some(r) => (r, 0),
+        None => {
+            let r = room.saturating_sub(1).max(1);
+            (r, (skip.min(n.saturating_sub(1)) / r) * r)
+        }
+    };
+    let mut cols: Vec<(usize, usize)> = Vec::new(); // (最初の項目, 幅)
+    let mut used = 0;
+    let mut i = start;
+    while i < n {
+        let w = col_w(i, rows);
+        if used + w > avail && !cols.is_empty() {
+            break;
+        }
+        cols.push((i, w));
+        used += w;
+        i += rows;
+    }
+    let shown_end = i.min(n);
+    let rest = n - shown_end;
+    let mut lines = Vec::new();
+    for r in 0..rows {
+        let mut spans = vec![Span::raw(" ")];
+        for (ci, &(c0, w)) in cols.iter().enumerate() {
+            let k = c0 + r;
+            if k < shown_end {
+                spans.extend(cell(k));
+                // 最後の列の後ろは埋めない（右端で切れて見えないように）。
+                if ci + 1 < cols.len() {
+                    spans.push(Span::raw(" ".repeat(w.saturating_sub(widths[k]))));
+                }
+            }
+        }
+        lines.push(Line::from(clip_right(spans, width)));
+    }
+    if rest > 0 || start > 0 {
+        let mut note = Vec::new();
+        if start > 0 {
+            note.push(format!("前に {start} 件"));
+        }
+        if rest > 0 {
+            note.push(format!("後に {rest} 件"));
+        }
+        lines.push(Line::styled(format!(" … {}（[ ] で送る）", note.join("・")), dim));
+    }
+    lines
+}
+
 fn draw_preview(frame: &mut Frame, app: &App, area: Rect) {
     let block = Block::new()
         .borders(Borders::LEFT)
-        .border_style(Style::new().fg(pal::BRANCH[0]));
+        .border_style(Style::new().fg(pal::DIVIDER));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let inner = Rect {
@@ -960,32 +1185,23 @@ fn draw_preview(frame: &mut Frame, app: &App, area: Rect) {
                     .map(|&k| app.tree.get(k))
                     .filter(|n| app.show_hidden || !n.hidden)
                     .collect();
+                // 見出しに、直下のファイルの合計サイズ。
+                let total: u64 = kids.iter().filter(|n| !n.is_dir_like()).map(|n| n.size).sum();
+                if total > 0 {
+                    lines[0].spans.push(Span::styled(format!(" · {}", human_size(total)), Style::new().fg(pal::META)));
+                }
+                lines.push(Line::raw(""));
                 if kids.is_empty() {
                     lines.push(Line::styled("（空）", dim));
                 }
-                // 見出しのフォルダから枝でつないで、中身だと分かるようにする。
-                let branch = Style::new().fg(pal::BRANCH[0]);
                 let room = height.saturating_sub(lines.len());
-                // [・] でスクロールした分を飛ばす。
-                let skip = app.preview_scroll.min(kids.len().saturating_sub(room));
-                let more = kids.len().saturating_sub(skip + room);
-                let take = if more > 0 { room.saturating_sub(1) } else { room };
-                for (i, n) in kids.iter().enumerate().skip(skip).take(take) {
-                    let last = i + 1 == kids.len();
+                let widths: Vec<usize> = kids.iter().map(|n| app.icons.icon(n).width() + n.name.width()).collect();
+                let cell = |k: usize| {
+                    let n = kids[k];
                     let st = name_style(n, false);
-                    let spans = vec![
-                        Span::styled(if last { " ╰── " } else { " ├── " }, branch),
-                        Span::styled(app.icons.icon(n), st),
-                        Span::styled(n.name.clone(), st),
-                    ];
-                    lines.push(Line::from(clip_right(spans, width)));
-                }
-                if more > 0 {
-                    lines.push(Line::from(vec![
-                        Span::styled(" ╰── ", branch),
-                        Span::styled(format!("… 他 {} 件", kids.len() - skip - take), dim),
-                    ]));
-                }
+                    vec![Span::styled(app.icons.icon(n), st), Span::styled(n.name.clone(), st)]
+                };
+                lines.extend(ls_grid(&widths, cell, width, room, app.preview_scroll, dim));
             }
             Children::Error(m) => lines.push(Line::styled(format!("⚠ 読み込めません: {m}"), Style::new().fg(pal::ERROR))),
             _ => lines.push(Line::styled("読み込み中…", dim)),
@@ -996,6 +1212,55 @@ fn draw_preview(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::raw(""));
         match app.preview_of(&node.path) {
             None => lines.push(Line::styled("読み込み中…", dim)),
+            Some(Preview::Image { image, width: w, height: h, .. }) => {
+                lines[0].spans.push(Span::styled(format!("  {w}×{h}"), Style::new().fg(pal::META)));
+                let img_area = Rect { y: inner.y + 2, height: inner.height.saturating_sub(2), ..inner };
+                // 窓（検索・一覧・確認）が上に重なるときは描かない（端末の画像は文字より上に出るため）。
+                let covered = app.search.is_some() || app.grep.is_some() || app.list.is_some() || app.confirm.is_some();
+                if covered {
+                    lines.push(Line::styled("（画像）", dim));
+                } else if img_area.height > 0
+                    && let Some(picker) = &app.picker
+                {
+                    let mut st = app.image_state.borrow_mut();
+                    if st.as_ref().is_none_or(|(p, _)| p != &node.path) {
+                        *st = Some((node.path.clone(), picker.new_resize_protocol(image.clone())));
+                    }
+                    if let Some((_, proto)) = st.as_mut() {
+                        frame.render_stateful_widget(ratatui_image::StatefulImage::default(), img_area, proto);
+                        *app.image_drawn.borrow_mut() = Some((node.path.clone(), img_area));
+                    }
+                }
+            }
+            Some(Preview::Archive { entries, more, .. }) => {
+                lines[0].spans.push(Span::styled(
+                    format!("  {} 項目{}", entries.len(), if *more { "以上" } else { "" }),
+                    Style::new().fg(pal::META),
+                ));
+                let room = height.saturating_sub(lines.len());
+                let skip = app.preview_scroll.min(entries.len().saturating_sub(room));
+                for e in entries.iter().skip(skip).take(room) {
+                    let name = e.name.trim_end_matches('/');
+                    let depth = name.matches('/').count().min(width / 4);
+                    let leaf = name.rsplit('/').next().unwrap_or(name);
+                    let (icon, st) = if e.is_dir {
+                        ("\u{f024b} ", Style::new().fg(pal::DIR).add_modifier(Modifier::BOLD))
+                    } else {
+                        ("\u{f15b} ", Style::new().fg(pal::FILE))
+                    };
+                    let icon = if app.icons == IconSet::Plain { "" } else { icon };
+                    let mut spans = vec![Span::raw(" ".repeat(1 + depth * 2)), Span::styled(icon, st), Span::styled(leaf.to_string(), st)];
+                    if !e.is_dir {
+                        let used = spans_width(&spans);
+                        let sz = human_size(e.size);
+                        if used + sz.width() + 2 < width {
+                            spans.push(Span::raw(" ".repeat(width - used - sz.width())));
+                            spans.push(Span::styled(sz, Style::new().fg(pal::META)));
+                        }
+                    }
+                    lines.push(Line::from(clip_right(spans, width)));
+                }
+            }
             Some(Preview::Empty) => lines.push(Line::styled("（空）", dim)),
             Some(Preview::Error(m)) => {
                 lines.push(Line::styled(format!("⚠ 読み込めません: {m}"), Style::new().fg(pal::ERROR)))
@@ -1137,6 +1402,102 @@ fn draw_search(frame: &mut Frame, app: &mut App, body: Rect) {
 }
 
 
+// ── 中身で検索 ──────────────────────────────────
+
+fn draw_grep(frame: &mut Frame, app: &mut App, body: Rect) {
+    let home = app.home.to_string_lossy().into_owned();
+    let w = body.width.saturating_sub(4).min(130);
+    let h = body.height.saturating_sub(2).max(5).min(body.height);
+    let area = Rect { x: body.x + (body.width - w) / 2, y: body.y + (body.height.saturating_sub(h)) / 2, width: w, height: h };
+    let icons = app.icons;
+    let Some(g) = app.grep.as_mut() else { return };
+    let base = pretty_path(&g.base.to_string_lossy(), &home);
+    let key = Style::new().fg(pal::ACCENT);
+    let txt = Style::new().fg(pal::META);
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(pal::ACCENT))
+        .title(Line::from(vec![
+            Span::styled(" 中身で検索 ", Style::new().fg(pal::ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{base} "), txt),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let width = inner.width as usize;
+
+    let mut lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled(" \u{f002} ", key),
+        Span::styled(g.query.clone(), Style::new().fg(pal::SEL_FILE).add_modifier(Modifier::BOLD)),
+        Span::styled("▏", key),
+    ])];
+    let count = g.count();
+    let more = if count >= crate::grep::MAX_HITS { " 以上" } else { "" };
+    let mut status = vec![Span::styled(format!(" {count} 件{more}（{} ファイル）", crate::app::with_commas(g.files())), txt)];
+    if g.scanning() {
+        status.push(Span::styled("  検索中…", Style::new().fg(pal::WARN)));
+    }
+    let mode = if g.all { "隠し/除外: 含む" } else { "隠し/除外: 含まない" };
+    let used = spans_width(&status);
+    if used + mode.width() + 2 <= width {
+        status.push(Span::raw(" ".repeat(width - used - mode.width() - 1)));
+        status.push(Span::styled(mode, txt));
+    }
+    lines.push(Line::from(status));
+    lines.push(Line::styled("─".repeat(width), Style::new().fg(pal::BRANCH[0])));
+
+    let list_h = (inner.height as usize).saturating_sub(lines.len());
+    g.scroll_into_view(list_h);
+    let (sel, offset) = (g.selected, g.offset);
+    let shown = g.slice(offset, list_h);
+    let icon = if icons == IconSet::Plain { "" } else { "\u{f15b} " };
+    for (i, hit) in shown.iter().enumerate() {
+        let selected = offset + i == sel;
+        let name_st = Style::new().fg(if selected { pal::SEL_FILE } else { pal::FILE });
+        let meta_st = Style::new().fg(if selected { pal::SEL_META } else { pal::META });
+        let text_st = Style::new().fg(if selected { pal::SEL_META } else { pal::HELP_TEXT });
+        let mut spans = vec![
+            Span::raw(" "),
+            Span::styled(icon, name_st),
+            Span::styled(hit.rel.clone(), name_st),
+            Span::styled(format!(":{}  ", hit.line), meta_st),
+        ];
+        // 一致した所に色を付ける。
+        let chars: Vec<char> = hit.text.chars().collect();
+        let mut pos = 0;
+        for &(a, b) in &hit.ranges {
+            // 範囲がおかしい物（重なり・はみ出し）は飛ばす。
+            let (a, b) = (a.min(chars.len()), b.min(chars.len()));
+            if a < pos || a >= b {
+                continue;
+            }
+            if a > pos {
+                spans.push(Span::styled(chars[pos..a].iter().collect::<String>(), text_st));
+            }
+            spans.push(Span::styled(chars[a..b].iter().collect::<String>(), text_st.fg(pal::HIT).add_modifier(Modifier::BOLD)));
+            pos = b;
+        }
+        if pos < chars.len() {
+            spans.push(Span::styled(chars[pos..].iter().collect::<String>(), text_st));
+        }
+        let mut line = Line::from(clip_right(spans, width));
+        if selected {
+            let used = spans_width(&line.spans);
+            if used < width {
+                line.spans.push(Span::raw(" ".repeat(width - used)));
+            }
+            line = line.style(Style::new().bg(pal::SEL_BG));
+        }
+        lines.push(line);
+    }
+    if shown.is_empty() && !g.scanning() {
+        let msg = if g.query.is_empty() { "  探す文字を入れてください" } else { "  見つかりません" };
+        lines.push(Line::styled(msg, Style::new().fg(pal::DIM).add_modifier(Modifier::ITALIC)));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 // ── 色 ───────────────────────────────────────
 
 fn fade_color(c: Color, t: f32) -> Color {
@@ -1257,6 +1618,33 @@ pub fn human_size(n: u64) -> String {
     }
 }
 
+/// 更新からの時間を「今」「2 分前」「3 時間前」「5 日前」「2 か月前」「1 年前」の形に。色は新しいほど明るい。
+fn relative_date(t: Option<SystemTime>, now: SystemTime) -> (String, Color) {
+    // 日時がない物（vfat の一番上など、1970-01-01 のまま）は出さない。
+    let Some(t) = t.filter(|t| t.duration_since(SystemTime::UNIX_EPOCH).is_ok_and(|d| d.as_secs() > 86_400)) else {
+        return (String::new(), pal::META);
+    };
+    let secs = now.duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    const MIN: u64 = 60;
+    const HOUR: u64 = 60 * MIN;
+    const DAY: u64 = 24 * HOUR;
+    let text = match secs {
+        s if s < MIN => "今".to_string(),
+        s if s < HOUR => format!("{} 分前", s / MIN),
+        s if s < DAY => format!("{} 時間前", s / HOUR),
+        s if s < 30 * DAY => format!("{} 日前", s / DAY),
+        s if s < 365 * DAY => format!("{} か月前", s / (30 * DAY)),
+        s => format!("{} 年前", s / (365 * DAY)),
+    };
+    let color = match secs {
+        s if s < HOUR => pal::DATE_NEW,
+        s if s < DAY => pal::HELP_TEXT,
+        s if s < 7 * DAY => pal::DATE_WEEK,
+        _ => pal::META,
+    };
+    (text, color)
+}
+
 fn date_text(t: Option<SystemTime>) -> String {
     match t {
         Some(t) => DateTime::<Local>::from(t).format("%y-%m-%d %H:%M").to_string(),
@@ -1297,6 +1685,51 @@ fn pad_left(s: &str, w: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ls_grid_layout() {
+        let grid = |names: &[&str], width: usize, room: usize, skip: usize| {
+            let widths: Vec<usize> = names.iter().map(|n| n.width()).collect();
+            ls_grid(&widths, |k| vec![Span::raw(names[k].to_string())], width, room, skip, Style::new())
+        };
+        // 全て入る：上から下へ、少ない行の数で。
+        let names = ["aa", "bbbb", "c", "dd", "eeeeee"];
+        let lines = grid(&names, 20, 10, 0);
+        let all: String = lines.iter().map(|l| text(&l.spans)).collect::<Vec<_>>().join("\n");
+        for n in names {
+            assert!(all.contains(n), "{all}");
+        }
+        assert!(lines.iter().all(|l| spans_width(&l.spans) <= 20), "{all}");
+        assert!(lines.len() < names.len());
+        // 1 列目は上から順に。
+        assert!(text(&lines[0].spans).trim_start().starts_with("aa"));
+        // 入りきらない：最後の行に残りの数、送ると前の数も。
+        let many: Vec<String> = (0..100).map(|i| format!("name{i:03}")).collect();
+        let refs: Vec<&str> = many.iter().map(|s| s.as_str()).collect();
+        let lines = grid(&refs, 30, 5, 0);
+        assert_eq!(lines.len(), 5);
+        assert!(text(&lines[4].spans).contains("後に"));
+        let lines = grid(&refs, 30, 5, 8);
+        assert!(text(&lines[0].spans).contains("name008"), "{}", text(&lines[0].spans));
+        assert!(text(&lines[4].spans).contains("前に 8 件"));
+    }
+
+    #[test]
+    fn relative_dates() {
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100_000_000);
+        let ago = |s: u64| relative_date(Some(now - std::time::Duration::from_secs(s)), now).0;
+        assert_eq!(ago(5), "今");
+        assert_eq!(ago(125), "2 分前");
+        assert_eq!(ago(3 * 3600 + 5), "3 時間前");
+        assert_eq!(ago(5 * 86400), "5 日前");
+        assert_eq!(ago(65 * 86400), "2 か月前");
+        assert_eq!(ago(800 * 86400), "2 年前");
+        // 未来の日時（時計のずれ）は「今」。
+        assert_eq!(relative_date(Some(now + std::time::Duration::from_secs(50)), now).0, "今");
+        assert_eq!(relative_date(None, now).0, "");
+        assert_eq!(relative_date(Some(SystemTime::UNIX_EPOCH), now).0, "");
+        assert!(ago(11 * 30 * 86400).width() <= DATE_W);
+    }
 
     fn text(spans: &[Span]) -> String {
         spans.iter().map(|s| s.content.as_ref()).collect()

@@ -74,3 +74,20 @@ pub fn open_default(path: &Path) -> io::Result<()> {
     });
     Ok(())
 }
+
+/// コマンドを動かして出力を受け取る。`limit` を過ぎても終わらなければ止めて None（応えない相手で画面を止めないように）。
+pub fn output_within(cmd: &mut Command, limit: std::time::Duration) -> Option<std::process::Output> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}

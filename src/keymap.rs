@@ -57,6 +57,16 @@ pub enum Action {
     Unmark,
     /// 切り取りを全て解除する。
     Uncut,
+    /// 選んだ物のパスをクリップボードへ（Y）。
+    CopyPath,
+    /// コピーした物を指すリンクを、今いるフォルダに作る（L）。
+    PasteLink,
+    /// 圧縮（C）。
+    Compress,
+    /// 展開（u）。
+    Extract,
+    /// ファイルの中身で探す（g）。
+    Grep,
     Copy,
     Cut,
     Paste,
@@ -109,6 +119,7 @@ pub const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("/", "絞り込み"),
             ("F", "検索"),
+            ("g", "中身で検索"),
             ("p", "プレビュー"),
             ("[ / ]", "プレビューを上へ/下へ"),
             ("h", "隠しファイル"),
@@ -129,9 +140,13 @@ pub const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("x", "切り取り"),
             ("X", "切り取りを全て解除"),
             ("v", "貼り付け"),
+            ("L", "リンクとして貼り付け"),
+            ("Y", "パスをコピー"),
             ("n", "名前の変更"),
             ("a", "新しいファイル"),
             ("A", "新しいフォルダ"),
+            ("C", "圧縮"),
+            ("u", "展開"),
             ("D/Del", "ゴミ箱へ"),
             ("U", "元に戻す"),
             ("G", "ゴミ箱"),
@@ -150,7 +165,7 @@ pub const HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("%", "区画の切り替え"),
             ("T", "ターミナル"),
             ("R", "root 権限で開く"),
-            ("?", "ヘルプ"),
+            ("?", "ヘルプ/閉じる"),
             ("q", "終了"),
         ],
     ),
@@ -179,7 +194,7 @@ pub const FOOTER_TRASH: &[(&str, &str)] = &[
 pub const FOOTER_OPEN: &[(&str, &str)] = &[("t/d ↑/↓", "選ぶ"), ("Enter", "開く"), ("1〜9", "番号で開く"), ("Esc", "閉じる")];
 
 /// デバイスの窓のキー。
-pub const FOOTER_DEVICES: &[(&str, &str)] = &[("t/d ↑/↓", "選ぶ"), ("Enter", "開く"), ("Esc", "閉じる")];
+pub const FOOTER_DEVICES: &[(&str, &str)] = &[("t/d ↑/↓", "選ぶ"), ("Enter", "開く"), ("u", "取り外す"), ("Esc", "閉じる")];
 
 /// ネットワークの窓のキー。
 pub const FOOTER_NETWORK: &[(&str, &str)] =
@@ -206,6 +221,17 @@ pub const FOOTER_FILTER: &[(&str, &str)] = &[
 
 /// 検索の窓の中のキー。
 pub const FOOTER_SEARCH: &[(&str, &str)] = &[
+    ("↑/↓", "選ぶ"),
+    ("PgUp/Dn", "10件ずつ"),
+    ("Enter", "移動"),
+    ("Tab", "隠し/除外も探す"),
+    ("BS", "1文字消す"),
+    ("Ctrl+U", "全て消す"),
+    ("Esc", "閉じる"),
+];
+
+/// 中身で検索の窓のキー。
+pub const FOOTER_GREP: &[(&str, &str)] = &[
     ("↑/↓", "選ぶ"),
     ("PgUp/Dn", "10件ずつ"),
     ("Enter", "移動"),
@@ -245,6 +271,7 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('?') => Action::ToggleKeys,
         KeyCode::Char('/') => Action::Filter,
         KeyCode::Char('F') => Action::Search,
+        KeyCode::Char('g') => Action::Grep,
         KeyCode::Char('p') => Action::TogglePreview,
         KeyCode::Char('m') => Action::Mark,
         KeyCode::Char('M') => Action::Unmark,
@@ -257,6 +284,10 @@ pub fn action_for(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('A') => Action::NewDir,
         KeyCode::Char('D') | KeyCode::Delete => Action::Trash,
         KeyCode::Char('U') => Action::Undo,
+        KeyCode::Char('Y') => Action::CopyPath,
+        KeyCode::Char('L') => Action::PasteLink,
+        KeyCode::Char('C') => Action::Compress,
+        KeyCode::Char('u') => Action::Extract,
         KeyCode::Char('z') => Action::DeepSize(false),
         KeyCode::Char('Z') => Action::DeepSize(true),
         KeyCode::Char('i') => Action::Info,

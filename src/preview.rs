@@ -19,6 +19,43 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 const MAX_HIGHLIGHT_LINE: usize = 4096;
 /// 出す行の上限。
 pub const MAX_LINES: usize = 3000;
+/// 画像として読むファイルの大きさの上限。
+const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+/// 画像を縮める大きさ（長い辺の画素数）。メモリを使いすぎないように。
+const IMAGE_EDGE: u32 = 1600;
+/// 圧縮ファイルの中身を読む件数。
+pub const ARCHIVE_ENTRIES: usize = 3000;
+
+/// 画像として読む拡張子か（png・jpg・jpeg・gif・webp・bmp・ico。大文字・小文字は区別しない）。
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"))
+}
+
+/// 画像を読んで縮める。読めなければ None（ふつうのファイルとして扱う）。
+fn load_image(path: &Path, size: u64) -> Option<Preview> {
+    if size > MAX_IMAGE_BYTES {
+        return None;
+    }
+    // ふつうのファイルとして開き直す（確かめたあとに名前付きパイプなどへ差し替えられていても止まらないように）。
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(f.take(MAX_IMAGE_BYTES))).with_guessed_format().ok()?;
+    // 画素の多すぎる画像（展開すると巨大になる物）で、メモリを食いつぶさないように。
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(20_000);
+    limits.max_image_height = Some(20_000);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let (width, height) = (img.width(), img.height());
+    let image = if width > IMAGE_EDGE || height > IMAGE_EDGE { img.thumbnail(IMAGE_EDGE, IMAGE_EDGE) } else { img };
+    Some(Preview::Image { image, width, height })
+}
 
 pub enum Preview {
     /// テキスト。`lines` は色分け済み（行番号は付けない。画面側が付ける）。
@@ -33,6 +70,10 @@ pub enum Preview {
     Binary { size: u64, kind: &'static str },
     /// 大きさ 0 のファイル。
     Empty,
+    /// 画像（縮めた物。`width`・`height` は元の大きさ）。
+    Image { image: image::DynamicImage, width: u32, height: u32 },
+    /// 圧縮ファイルの中身（先頭 ARCHIVE_ENTRIES 件。`more` はそれより多いとき）。
+    Archive { entries: Vec<crate::archive::Entry>, more: bool },
     /// 読めなかった（メッセージは io::Error の文字列）。
     Error(String),
 }
@@ -194,6 +235,18 @@ pub fn load_preview(path: &Path, max_lines: usize, hl: &Highlighter) -> Preview 
         Err(e) => return Preview::Error(e.to_string()),
     };
 
+    if total_size > 0 && is_image(path)
+        && let Some(p) = load_image(path, total_size)
+    {
+        return p;
+    }
+    if total_size > 0 && crate::archive::format_of(path).is_some() {
+        return match crate::archive::list(path, ARCHIVE_ENTRIES) {
+            Ok((entries, more)) => Preview::Archive { entries, more },
+            Err(e) => Preview::Error(e),
+        };
+    }
+
     let mut buf = Vec::new();
     if let Err(e) = file.take((MAX_BYTES + 1) as u64).read_to_end(&mut buf) {
         return Preview::Error(e.to_string());
@@ -299,6 +352,44 @@ mod tests {
 
     fn text_of(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn images_and_archives() {
+        let d = tmpdir("img");
+        let png = d.join("a.PNG");
+        image::RgbImage::from_fn(40, 20, |x, _| image::Rgb([x as u8 * 6, 0, 0])).save_with_format(&png, image::ImageFormat::Png).unwrap();
+        let hl = Highlighter::new();
+        match load_preview(&png, 10, &hl) {
+            Preview::Image { width, height, image } => {
+                assert_eq!((width, height), (40, 20));
+                assert_eq!((image.width(), image.height()), (40, 20));
+            }
+            _ => panic!("画像として読めていない"),
+        }
+        // 拡張子は画像でも、中身が画像でなければふつうに読む。
+        let fake = d.join("fake.jpg");
+        std::fs::write(&fake, "not an image").unwrap();
+        assert!(matches!(load_preview(&fake, 10, &hl), Preview::Text { .. }));
+        assert!(is_image(Path::new("x.webp")) && !is_image(Path::new("x.svg")));
+
+        // 圧縮ファイルは中身の一覧。
+        let src = d.join("in");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("f.txt"), "x").unwrap();
+        let tgz = d.join("p.tar.gz");
+        let _ = std::fs::remove_file(&tgz);
+        crate::archive::compress(&[src], &tgz).unwrap();
+        match load_preview(&tgz, 10, &hl) {
+            Preview::Archive { entries, more, .. } => {
+                assert!(!more);
+                assert!(entries.iter().any(|e| e.name == "in/f.txt"));
+            }
+            _ => panic!("圧縮ファイルの中身が出ていない"),
+        }
+        let bad = d.join("bad.zip");
+        std::fs::write(&bad, "nope").unwrap();
+        assert!(matches!(load_preview(&bad, 10, &hl), Preview::Error(_)));
     }
 
     #[test]

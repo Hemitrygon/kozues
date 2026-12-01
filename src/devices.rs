@@ -1,7 +1,7 @@
 //! つないでいるストレージ（USB メモリなど）の一覧と、マウント。
 //! 一覧は `lsblk -P`、マウントは `udisksctl mount`（root 権限は要らない）を使う。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// ファイルシステムを持つ 1 つの区画（またはディスク）。
@@ -122,6 +122,52 @@ pub fn mount(dev: &str) -> Result<PathBuf, String> {
     }
     // 「Mounted /dev/sda1 at /run/media/user/USB.」の形。
     parse_mounted(&text).ok_or_else(|| text.trim().to_string())
+}
+
+/// 安全に取り外す：`dev` と同じディスクの区画を全てアンマウントし、ディスクの電源を切る
+/// （時間がかかるので、裏のスレッドから呼ぶ）。うまくいけば、ディスクの表示の名前を返す。
+pub fn eject(dev: &str) -> Result<String, String> {
+    let disk = crate::storage::disk_of(dev).ok_or_else(|| format!("ディスクが分かりません（{dev}）"))?;
+    let devs = list()?;
+    // システムの場所（/・/home・/boot など）を含むディスクは外さない（内蔵の物が取り外せる物に見えることがあるため）。
+    const SYSTEM: &[&str] = &["/", "/home", "/boot", "/boot/efi", "/usr", "/var", "/opt"];
+    if devs.iter().any(|d| {
+        crate::storage::disk_of(&d.dev).as_deref() == Some(disk.as_str())
+            && d.mountpoints.iter().any(|m| SYSTEM.iter().any(|s| m == Path::new(s)))
+    }) {
+        return Err("システムのディスクは取り外せません".into());
+    }
+    for d in devs.iter().filter(|d| !d.mountpoints.is_empty()) {
+        if crate::storage::disk_of(&d.dev).as_deref() != Some(disk.as_str()) {
+            continue;
+        }
+        udisksctl(&["unmount", "--no-user-interaction", "-b", &d.dev]).map_err(|e| {
+            if e.to_ascii_lowercase().contains("busy") {
+                let at = d.mountpoints.first().map(|m| m.display().to_string()).unwrap_or_default();
+                format!("使用中です（{at}）。ファイルやターミナルを閉じてください")
+            } else {
+                e
+            }
+        })?;
+    }
+    let disk_dev = format!("/dev/{disk}");
+    udisksctl(&["power-off", "--no-user-interaction", "-b", &disk_dev])
+        .map_err(|e| format!("アンマウントできましたが、電源を切れません（{e}）"))?;
+    Ok(disk)
+}
+
+/// udisksctl を動かし、失敗したらエラーの最初の行を返す。
+fn udisksctl(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("udisksctl")
+        .env("LC_ALL", "C")
+        .args(args)
+        .output()
+        .map_err(|e| format!("udisksctl を動かせません: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err.lines().find(|l| !l.trim().is_empty()).unwrap_or("失敗").trim().to_string())
 }
 
 fn parse_mounted(text: &str) -> Option<PathBuf> {

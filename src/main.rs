@@ -1,11 +1,15 @@
 //! kozues — 木をたどるファイルマネージャー。
 
 mod app;
+mod archive;
+mod clipboard;
 mod config;
 mod devices;
 mod dirsize;
 mod fileops;
+mod grep;
 mod icons;
+mod kdeconnect;
 mod keymap;
 mod loader;
 mod network;
@@ -15,6 +19,7 @@ mod prompt;
 mod search;
 mod shell;
 mod sort;
+mod storage;
 mod sysinfo;
 mod tree;
 mod ui;
@@ -153,6 +158,9 @@ fn main() -> Result<()> {
     if let Some(e) = cfg_err {
         app.flash(e);
     }
+    // 画像の描き方（kitty・sixel など）を端末に問い合わせる。画面の準備（raw モード）の前に行う
+    // （問い合わせは自分で raw モードを入れて戻すので、あとで行うと画面の raw モードまで戻してしまう）。
+    app.picker = Some(image_picker());
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &mut app);
     ratatui::restore();
@@ -162,6 +170,27 @@ fn main() -> Result<()> {
         let _ = std::fs::write(f, app.exit_dir().to_string_lossy().as_bytes());
     }
     result
+}
+
+/// 画像の描き方を決める。問い合わせに答える端末（Konsole・kitty・WezTerm など）のときだけ問い合わせ、
+/// ほかは文字の半分のブロックで描く（答えない端末では、待たされるうえ、待つ係が最初のキーを吸ってしまうため）。
+fn image_picker() -> ratatui_image::picker::Picker {
+    use ratatui_image::picker::{Picker, cap_parser::QueryStdioOptions};
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let term = var("TERM");
+    let answers = std::env::var_os("TMUX").is_none()
+        && (std::env::var_os("KONSOLE_VERSION").is_some()
+            || std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || std::env::var_os("WEZTERM_EXECUTABLE").is_some()
+            || matches!(var("TERM_PROGRAM").as_str(), "WezTerm" | "iTerm.app" | "ghostty")
+            || term.contains("kitty")
+            || term.contains("foot")
+            || term.contains("ghostty"));
+    if !answers {
+        return Picker::halfblocks();
+    }
+    let opts = QueryStdioOptions { timeout: Duration::from_millis(500), ..Default::default() };
+    Picker::from_query_stdio_with_options(opts).unwrap_or_else(|_| Picker::halfblocks())
 }
 
 fn show_cursor() {
@@ -182,6 +211,9 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             dirty = true;
         }
         if app.tick_search() {
+            dirty = true;
+        }
+        if app.tick_grep() {
             dirty = true;
         }
         if app.update_preview() {
@@ -216,7 +248,14 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
         }
 
         // 動きの途中は 1 こま（約 16ms）ごとに描き直す。
-        let wait = if app.animating() || app.search.is_some() { 16 } else { 40 };
+        let wait = if app.full_redraw {
+            // 前の画像を消す描き直しは、待たずにすぐ行う。
+            0
+        } else if app.animating() || app.search.is_some() || app.grep.is_some() {
+            16
+        } else {
+            40
+        };
         if event::poll(Duration::from_millis(wait))? {
             // 溜まっているキーは、描く前にまとめて受け取る（押し続けたときに遅れないように）。
             let mut n = 0;
@@ -244,6 +283,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             let res = shell::run_shell(&dir);
             *terminal = ratatui::init();
             terminal.clear()?;
+            // 端末が画面を切り替えると、送った画像を忘れることがあるので、作り直させる。
+            app.image_state.borrow_mut().take();
             match res {
                 Err(e) => app.flash(format!("ターミナルを開けません: {e}")),
                 Ok(last) => app.after_shell(id, last),
@@ -257,6 +298,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             let res = opener::run_terminal(&args, &file);
             *terminal = ratatui::init();
             terminal.clear()?;
+            // 端末が画面を切り替えると、送った画像を忘れることがあるので、作り直させる。
+            app.image_state.borrow_mut().take();
             app.after_editor(res);
             dirty = true;
         }
@@ -268,6 +311,8 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             let res = shell::run_admin(&dir, &[icons.to_string()]);
             *terminal = ratatui::init();
             terminal.clear()?;
+            // 端末が画面を切り替えると、送った画像を忘れることがあるので、作り直させる。
+            app.image_state.borrow_mut().take();
             match res {
                 Err(e) => app.flash(format!("root 権限で開けません: {e}")),
                 Ok(ok) => app.after_admin(ok),

@@ -33,6 +33,12 @@ pub enum Op {
     RestoreItems(Vec<trash::TrashItem>),
     /// ゴミ箱の中の物を、完全に削除する（元に戻せない）。
     PurgeItems(Vec<trash::TrashItem>),
+    /// `srcs` を指すシンボリックリンク（リンク先は絶対パス）を `dest_dir` の中に作る。名前がぶつかれば「名前 (2)」。
+    Link { srcs: Vec<PathBuf>, dest_dir: PathBuf },
+    /// `srcs` を圧縮して `dest` を作る（形式は `dest` の名前で決まる。archive::compress）。
+    Compress { srcs: Vec<PathBuf>, dest: PathBuf },
+    /// `archive` を `dest_dir` の中の新しいフォルダへ展開する（archive::extract）。
+    Extract { archive: PathBuf, dest_dir: PathBuf },
 }
 
 /// 取り消し方。
@@ -74,6 +80,9 @@ pub struct Outcome {
 /// - Rename: "名前を変更: {新しい名前}"
 /// - CreateFile / CreateDir: "作成: {名前}"
 /// - Undo: "元に戻した"
+/// - Link: "リンクを作成: {n} 件"
+/// - Compress: "圧縮: {名前}"
+/// - Extract: "展開: {できたフォルダの名前}"
 pub const _LABELS: () = ();
 
 /// `dir` の中に `name` を置くときの、ぶつからない場所。
@@ -449,6 +458,51 @@ pub fn run(op: Op, progress: &mut dyn FnMut(u64, u64, &str)) -> Outcome {
             }
         },
 
+        Op::Link { srcs, dest_dir } => {
+            let mut created = Vec::new();
+            let mut errors = Vec::new();
+            for src in &srcs {
+                let Some(name) = src.file_name() else { continue };
+                let dest = unique_dest(&dest_dir, name);
+                match std::os::unix::fs::symlink(src, &dest) {
+                    Ok(()) => created.push(dest),
+                    Err(e) => errors.push(format!("{}: {e}", display_name(src))),
+                }
+            }
+            Outcome {
+                label: format!("リンクを作成: {} 件", created.len()),
+                undo: (!created.is_empty()).then(|| Undo::TrashCreated { paths: created.clone() }),
+                created,
+                errors,
+            }
+        }
+
+        Op::Compress { srcs, dest } => {
+            progress(0, 1, &display_name(&dest));
+            match crate::archive::compress(&srcs, &dest) {
+                Ok(()) => Outcome {
+                    label: format!("圧縮: {}", display_name(&dest)),
+                    created: vec![dest.clone()],
+                    undo: Some(Undo::TrashCreated { paths: vec![dest] }),
+                    errors: Vec::new(),
+                },
+                Err(e) => Outcome { errors: vec![format!("{}: {e}", display_name(&dest))], ..Default::default() },
+            }
+        }
+
+        Op::Extract { archive, dest_dir } => {
+            progress(0, 1, &display_name(&archive));
+            match crate::archive::extract(&archive, &dest_dir) {
+                Ok(folder) => Outcome {
+                    label: format!("展開: {}", display_name(&folder)),
+                    created: vec![folder.clone()],
+                    undo: Some(Undo::TrashCreated { paths: vec![folder] }),
+                    errors: Vec::new(),
+                },
+                Err(e) => Outcome { errors: vec![format!("{}: {e}", display_name(&archive))], ..Default::default() },
+            }
+        }
+
         Op::PurgeItems(items) => {
             let n = items.len();
             match trash::os_limited::purge_all(&items) {
@@ -774,6 +828,48 @@ mod tests {
         assert!(d.join("nd").is_dir());
         let out = run(Op::CreateDir { path: d.join("nd") }, &mut noop());
         assert!(out.errors[0].contains("同じ名前があります"));
+    }
+
+    #[test]
+    fn link_compress_extract() {
+        let d = tmp("lce");
+        fs::write(d.join("f.txt"), "hi").unwrap();
+        fs::create_dir(d.join("dir")).unwrap();
+        fs::write(d.join("dir/in.txt"), "in").unwrap();
+        let to = d.join("to");
+        fs::create_dir(&to).unwrap();
+
+        // リンク：絶対パスを指し、ぶつかれば (2)。
+        let out = run(Op::Link { srcs: vec![d.join("f.txt"), d.join("dir")], dest_dir: to.clone() }, &mut noop());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.label, "リンクを作成: 2 件");
+        assert_eq!(out.created, vec![to.join("f.txt"), to.join("dir")]);
+        assert_eq!(fs::read_link(to.join("f.txt")).unwrap(), d.join("f.txt"));
+        assert_eq!(fs::read_to_string(to.join("dir/in.txt")).unwrap(), "in");
+        assert_eq!(out.undo, Some(Undo::TrashCreated { paths: vec![to.join("f.txt"), to.join("dir")] }));
+        let out = run(Op::Link { srcs: vec![d.join("f.txt")], dest_dir: to.clone() }, &mut noop());
+        assert_eq!(out.created, vec![to.join("f (2).txt")]);
+        assert!(fs::symlink_metadata(to.join("f (2).txt")).unwrap().file_type().is_symlink());
+
+        // 圧縮と展開。
+        let zip = d.join("pack.zip");
+        let out = run(Op::Compress { srcs: vec![d.join("dir"), d.join("f.txt")], dest: zip.clone() }, &mut noop());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.label, "圧縮: pack.zip");
+        assert_eq!(out.created, vec![zip.clone()]);
+        assert_eq!(out.undo, Some(Undo::TrashCreated { paths: vec![zip.clone()] }));
+        let out = run(Op::Compress { srcs: vec![d.join("dir")], dest: zip.clone() }, &mut noop());
+        assert_eq!(out.errors.len(), 1, "同じ名前は上書きしない");
+        assert!(out.undo.is_none());
+
+        let out = run(Op::Extract { archive: zip.clone(), dest_dir: to.clone() }, &mut noop());
+        assert!(out.errors.is_empty(), "{:?}", out.errors);
+        assert_eq!(out.label, "展開: pack");
+        assert_eq!(out.created, vec![to.join("pack")]);
+        assert_eq!(fs::read_to_string(to.join("pack/dir/in.txt")).unwrap(), "in");
+        assert_eq!(out.undo, Some(Undo::TrashCreated { paths: vec![to.join("pack")] }));
+        let out = run(Op::Extract { archive: d.join("f.txt"), dest_dir: to.clone() }, &mut noop());
+        assert_eq!(out.errors.len(), 1);
     }
 
     #[test]
