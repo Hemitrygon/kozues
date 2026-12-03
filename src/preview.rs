@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use ratatui::style::{Color, Modifier, Style};
@@ -165,6 +166,10 @@ impl Highlighter {
                             _ => spans.push(Span::styled(content, rat_style)),
                         }
                     }
+                    // まとめて減った分の空きを返す（3000 行で 1 MB ほどになることがある）。
+                    if spans.capacity() > spans.len() * 2 {
+                        spans.shrink_to_fit();
+                    }
                     lines.push(Line::from(spans));
                 }
                 Err(_) => {
@@ -223,7 +228,20 @@ pub fn binary_kind(path: &Path) -> &'static str {
 /// - 文字として読む（UTF-8 でない所は String::from_utf8_lossy で置き換える）。MAX_BYTES で切ったときは、
 ///   途中で切れた最後の行を捨てる。
 /// - 先頭 max_lines 行だけを色分けする。max_lines 行より多い、または MAX_BYTES で切ったら truncated = true。
+#[cfg(test)]
 pub fn load_preview(path: &Path, max_lines: usize, hl: &Highlighter) -> Preview {
+    load_preview_with(path, max_lines, &mut |text, path| hl.highlight(text, path))
+}
+
+/// 色分けを頼む先（テキスト, パス）→（行, 言語の名前）。
+type HighlightFn<'a> = dyn FnMut(&str, &Path) -> (Vec<Line<'static>>, Option<String>) + 'a;
+
+/// load_preview の中身。色分けは `highlight` に頼む（色分けが要るテキストのときだけ呼ぶ）。
+fn load_preview_with(
+    path: &Path,
+    max_lines: usize,
+    highlight: &mut HighlightFn,
+) -> Preview {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => return Preview::Error(e.to_string()),
@@ -290,7 +308,7 @@ pub fn load_preview(path: &Path, max_lines: usize, hl: &Highlighter) -> Preview 
     }
 
     let head = &text[..end_byte];
-    let (lines, language) = hl.highlight(head, path);
+    let (lines, language) = highlight(head, path);
     Preview::Text {
         lines,
         truncated: bytes_truncated || lines_truncated,
@@ -304,28 +322,24 @@ pub struct PreviewWorker {
     pub rx: Receiver<(PathBuf, Preview)>,
 }
 
+/// 色分けの道具を、この時間だけ頼みが来なければ捨てる。言語ごとにコンパイルした正規表現が
+/// 溜まって数十 MB になり、持っている限り減らないため。
+const HIGHLIGHTER_IDLE: Duration = Duration::from_secs(30);
+
 impl PreviewWorker {
-    /// スレッドを起こす。Highlighter はスレッドの中で、最初の頼みが来たときに 1 回だけ作る。
+    /// スレッドを起こす。Highlighter はスレッドの中で、頼みが来たときに作る。
     /// 頼みがたまっていたら最後のものだけを処理する（try_recv で読み捨てる）。
     /// 結果は (頼まれたパス, load_preview(path, MAX_LINES, &hl)) を送る。送れなくなったら終わる。
+    /// HIGHLIGHTER_IDLE のあいだ頼みが来なければ Highlighter を捨て、メモリを OS に返す。
     pub fn new() -> Self {
+        Self::with_idle(HIGHLIGHTER_IDLE, crate::sysinfo::release_memory)
+    }
+
+    /// new の中身。idle と、捨てたときに呼ぶもの（試験で数えるため）を選べる。
+    fn with_idle(idle: Duration, on_drop: impl FnMut() + Send + 'static) -> Self {
         let (req_tx, req_rx) = crossbeam_channel::unbounded::<PathBuf>();
         let (res_tx, res_rx) = crossbeam_channel::unbounded::<(PathBuf, Preview)>();
-
-        thread::spawn(move || {
-            let mut hl: Option<Highlighter> = None;
-            while let Ok(mut path) = req_rx.recv() {
-                while let Ok(newer) = req_rx.try_recv() {
-                    path = newer;
-                }
-                let highlighter = hl.get_or_insert_with(Highlighter::new);
-                let preview = load_preview(&path, MAX_LINES, highlighter);
-                if res_tx.send((path, preview)).is_err() {
-                    break;
-                }
-            }
-        });
-
+        thread::spawn(move || worker_loop(req_rx, res_tx, idle, on_drop));
         Self {
             tx: req_tx,
             rx: res_rx,
@@ -334,6 +348,50 @@ impl PreviewWorker {
 
     pub fn request(&self, path: PathBuf) {
         let _ = self.tx.send(path);
+    }
+}
+
+/// プレビュー係のスレッドの中身。色分けの道具は、色分けが要るテキストのときだけ作る。
+/// 最後に色分けしてから `idle` のあいだ使わなければ捨てる（画像などを見ている間も数える）。
+fn worker_loop(
+    req_rx: Receiver<PathBuf>,
+    res_tx: Sender<(PathBuf, Preview)>,
+    idle: Duration,
+    mut on_drop: impl FnMut(),
+) {
+    let mut hl: Option<Highlighter> = None;
+    let mut last_used = std::time::Instant::now();
+    loop {
+        let got = if hl.is_some() {
+            let left = idle.saturating_sub(last_used.elapsed());
+            req_rx.recv_timeout(left).map_err(|e| e.is_disconnected())
+        } else {
+            req_rx.recv().map_err(|_| true)
+        };
+        let mut path = match got {
+            Ok(p) => p,
+            Err(true) => return,
+            Err(false) => {
+                hl = None;
+                on_drop();
+                continue;
+            }
+        };
+        while let Ok(newer) = req_rx.try_recv() {
+            path = newer;
+        }
+        // 画像などを見ている間に時間が過ぎていたら、ここで捨てる。
+        if hl.is_some() && last_used.elapsed() >= idle {
+            hl = None;
+            on_drop();
+        }
+        let preview = load_preview_with(&path, MAX_LINES, &mut |text, p| {
+            last_used = std::time::Instant::now();
+            hl.get_or_insert_with(Highlighter::new).highlight(text, p)
+        });
+        if res_tx.send((path, preview)).is_err() {
+            return;
+        }
     }
 }
 
@@ -507,6 +565,41 @@ mod tests {
         let (got, pv) = w.rx.recv_timeout(Duration::from_secs(20)).unwrap();
         assert_eq!(got, p);
         assert!(matches!(pv, Preview::Text { .. }));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn worker_drops_highlighter_when_idle() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = tmpdir("idle");
+        let p = d.join("a.rs");
+        std::fs::write(&p, "fn main() {}\n").unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let c = drops.clone();
+        let w = PreviewWorker::with_idle(Duration::from_millis(100), move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        // 色分けの要らない物だけなら作らないので、捨てることもない。
+        let bin = d.join("b.bin");
+        std::fs::write(&bin, [0u8, 1, 2, 0, 0]).unwrap();
+        w.request(bin.clone());
+        assert!(matches!(w.rx.recv_timeout(Duration::from_secs(20)).unwrap().1, Preview::Binary { .. }));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        w.request(p.clone());
+        assert!(matches!(w.rx.recv_timeout(Duration::from_secs(20)).unwrap().1, Preview::Text { .. }));
+        std::thread::sleep(Duration::from_millis(500));
+        // 捨てるのは 1 回だけ（捨てたあとは、次の頼みまで待つ）。
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        // 捨てたあとも、作り直して色分けできる。
+        w.request(p.clone());
+        let (got, pv) = w.rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(got, p);
+        match pv {
+            Preview::Text { language, .. } => assert_eq!(language.as_deref(), Some("Rust")),
+            _ => panic!("text expected"),
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 }

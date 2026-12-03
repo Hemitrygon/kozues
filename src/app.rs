@@ -98,7 +98,7 @@ pub struct PaneState {
     filter: Option<Filter>,
     pending_reveal: Option<PathBuf>,
     pending_select: Option<PathBuf>,
-    pending_enter: Option<NodeId>,
+    pending_enter: Option<(NodeId, u64)>,
     last_cursor_y: usize,
     last_anchor: Option<NodeId>,
     shift: f32,
@@ -353,7 +353,7 @@ pub struct App {
     shift_target: f32,
     last_frame: Instant,
     /// 開いて中へ入ろうとしたが、まだ読み込み中のディレクトリ。届いたら中へ入る。
-    pending_enter: Option<NodeId>,
+    pending_enter: Option<(NodeId, u64)>,
     /// 次に描くとき、カーソルをこの縦位置に合わせる（ソートのとき）。
     keep_y: Option<usize>,
     /// 分割ビューの控えの区画（分割していなければ None）。
@@ -368,7 +368,7 @@ pub struct App {
     /// 計算中のフォルダの名前（計算していなければ None）。
     pub sizing: Option<String>,
     /// 計算した合計（フォルダのパス → 合計）。読み直したノードにも入れる。
-    deep_sizes: HashMap<PathBuf, u64>,
+    deep_sizes: crate::tree::DeepSizes,
     /// 計算の途中で並べ直す・描き直すための時刻。
     size_sorted_at: Instant,
     size_drawn_at: Instant,
@@ -481,7 +481,7 @@ impl App {
             sizer: SizeWorker::new(),
             size_job: 0,
             sizing: None,
-            deep_sizes: HashMap::new(),
+            deep_sizes: Default::default(),
             size_sorted_at: Instant::now(),
             size_drawn_at: Instant::now(),
             size_resort_due: false,
@@ -565,8 +565,9 @@ impl App {
         if changed {
             let sel = self.selected();
             self.refresh(sel);
-            if let Some(id) = self.pending_enter {
-                if sel == Some(id) {
+            if let Some((id, generation)) = self.pending_enter {
+                // 番号だけでなく世代も確かめる（中身を放したあと、同じ番号が別の物に使われることがある）。
+                if sel == Some(id) && self.tree.owns(id, generation) {
                     if matches!(self.tree.get(id).children, Children::Loaded(_) | Children::Error(_)) {
                         self.pending_enter = None;
                         self.step_inside();
@@ -655,7 +656,32 @@ impl App {
     }
 
     /// 行を作り直し、`keep` のノードにカーソルを合わせる（見えなければ近くの祖先へ）。
+    /// そのあと、カーソルから遠い、開いていないフォルダの中身を放す。
     pub fn refresh(&mut self, keep: Option<NodeId>) {
+        self.refresh_rows(keep);
+        self.unload_far();
+    }
+
+    /// カーソルから遠い、開いていないフォルダの中身を放す（先読み・たたんだ分が溜まり続けないように）。
+    /// 行がツリーと合っている時（作り直した直後）にだけ呼ぶ。行が古いままだと、画面に出ている物を放してしまう。
+    /// カーソルの上下 2 画面分と、先読みする所のフォルダは残す（少し動くたびに読み直さないように）。
+    fn unload_far(&mut self) {
+        let h = self.view_height.max(1);
+        let from = self.cursor.saturating_sub(2 * h);
+        let to = (self.cursor + 2 * h + PREFETCH_AHEAD + 1).min(self.rows.len());
+        let keep: HashSet<NodeId> = self.rows[from.min(to)..to]
+            .iter()
+            .filter_map(|r| match r.kind {
+                RowKind::Node(id) if self.tree.get(id).is_dir_like() => Some(id),
+                _ => None,
+            })
+            .collect();
+        if self.tree.unload_closed(&keep) >= 1000 {
+            self.schedule_trim(1);
+        }
+    }
+
+    fn refresh_rows(&mut self, keep: Option<NodeId>) {
         let old_cursor = self.cursor;
         // 今の行が消えたときのために、親と「フォルダの中で何番目か」を覚えておく。
         let place = match self.rows.get(self.cursor).map(|r| &r.kind) {
@@ -1047,7 +1073,7 @@ impl App {
         if matches!(self.tree.get(id).children, Children::Loaded(_)) {
             self.step_inside();
         } else {
-            self.pending_enter = Some(id);
+            self.pending_enter = Some((id, self.tree.get(id).generation));
         }
     }
 
@@ -1483,8 +1509,13 @@ impl App {
     /// 検索を閉じる。集めた一覧は捨て、少し待ってから（裏のスレッドが止まってから）メモリを OS に返す。
     fn end_search(&mut self) {
         self.search = None;
+        self.schedule_trim(3);
+    }
+
+    /// 少し待ってから、使い終わったメモリを OS に返す（`times` 回、間をおいて）。予約が入っていれば多い方を残す。
+    fn schedule_trim(&mut self, times: u8) {
         self.trim_at = Some(Instant::now() + Duration::from_millis(500));
-        self.trims_left = 3;
+        self.trims_left = self.trims_left.max(times);
     }
 
     /// 検索の裏の計算を進める。描き直しが要れば true。
@@ -1530,8 +1561,17 @@ impl App {
     fn start_grep(&mut self) {
         let Some(folder) = self.current_folder() else { return };
         let base = self.tree.get(folder).path.clone();
+        // 前の「メモリを返す」予約は取り消す（探している最中に返す処理を走らせない）。
+        self.trim_at = None;
+        self.trims_left = 0;
         self.grep = Some(crate::grep::ContentSearch::new(base, self.search_all));
         self.grep_seen = (0, false, 0);
+    }
+
+    /// 中身の検索を閉じる。少し待ってから（裏のスレッドが止まってから）メモリを OS に返す。
+    fn end_grep(&mut self) {
+        self.grep = None;
+        self.schedule_trim(3);
     }
 
     /// 裏で見つかった物が増えた・探し終わったら true（描き直す）。
@@ -1546,10 +1586,10 @@ impl App {
     fn grep_key(&mut self, key: KeyEvent) {
         let Some(g) = self.grep.as_mut() else { return };
         match key.code {
-            KeyCode::Esc => self.grep = None,
+            KeyCode::Esc => self.end_grep(),
             KeyCode::Enter => {
                 if let Some((path, line)) = g.selected_hit() {
-                    self.grep = None;
+                    self.end_grep();
                     self.preview_on = true;
                     self.grep_line = Some((path.clone(), line));
                     self.reveal(path);
@@ -1677,10 +1717,19 @@ impl App {
                 changed = true;
             }
         }
-        if !self.preview_on {
-            return changed;
+        let want = if self.preview_on { self.preview_target() } else { None };
+        // 選んでいない物のプレビューは放す（展開した画像は数 MB あるため）。画像なら、メモリも OS に返す。
+        // フォルダを選んだ（want が None）ときは画像だけを放し、テキストなどは残す（戻ったときに読み直さないように）。
+        if self.preview.as_ref().is_some_and(|(p, pv)| {
+            want.as_ref() != Some(p) && (want.is_some() || !self.preview_on || matches!(pv, Preview::Image { .. }))
+        }) {
+            if let Some((_, Preview::Image { .. })) = self.preview.take() {
+                self.schedule_trim(1);
+            }
+            if want.is_none() {
+                self.asked_preview = None;
+            }
         }
-        let want = self.preview_target();
         if let Some(p) = &want
             && want != self.asked_preview {
                 self.previewer.request(p.clone());
@@ -2834,11 +2883,15 @@ impl App {
 
     /// 計算の結果を受け取る。描き直しが要れば true。
     pub fn update_sizes(&mut self) -> bool {
-        let mut got: HashMap<PathBuf, u64> = HashMap::new();
+        let mut got = crate::tree::DeepSizes::default();
         let mut done = None;
         while let Ok(ev) = self.sizer.rx.try_recv() {
             match ev {
-                SizeEvent::Sizes { job, list } if job == self.size_job => got.extend(list),
+                SizeEvent::Sizes { job, list } if job == self.size_job => {
+                    for (p, size) in list {
+                        got.insert(&p, size);
+                    }
+                }
                 SizeEvent::Done { job, base, total, errors } if job == self.size_job => done = Some((base, total, errors)),
                 _ => {}
             }
@@ -2855,6 +2908,8 @@ impl App {
         let by_size = self.sort.deep;
         if let Some((base, total, errors)) = done {
             self.sizing = None;
+            // 計算の係が使った物（たくさんのパスなど）を OS に返す。
+            self.schedule_trim(1);
             if by_size {
                 self.resort_while_sizing();
             }
@@ -2939,7 +2994,7 @@ impl App {
 
     /// メモリ・CPU を測り直す。表示が変わったら true。
     pub fn usage_tick(&mut self) -> bool {
-        if self.search.is_none() && self.trim_at.is_some_and(|t| Instant::now() >= t) {
+        if self.search.is_none() && self.grep.is_none() && self.trim_at.is_some_and(|t| Instant::now() >= t) {
             // 返す処理は少し時間がかかることがあるので、画面のスレッドでは行わない。
             std::thread::spawn(sysinfo::release_memory);
             self.trims_left = self.trims_left.saturating_sub(1);

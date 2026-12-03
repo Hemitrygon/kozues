@@ -13,6 +13,45 @@ use crate::sort::SortSpec;
 
 pub type NodeId = usize;
 
+/// 下の階層の合計の大きさ（z・Z）の表。パスそのものでなく、パスのハッシュ（64 ビット）を鍵にする。
+/// 大きなフォルダでは数万件になり、パスを丸ごと持つと数 MB になるため。
+#[derive(Default, Debug)]
+pub struct DeepSizes(HashMap<u64, u64>);
+
+impl DeepSizes {
+    fn key(path: &Path) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut h);
+        h.finish()
+    }
+
+    pub fn get(&self, path: &Path) -> Option<u64> {
+        // z を使っていないときは、ハッシュを計算しない（読み込みのたびに全ての項目で呼ばれるため）。
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.get(&Self::key(path)).copied()
+    }
+
+    pub fn insert(&mut self, path: &Path, size: u64) {
+        self.0.insert(Self::key(path), size);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+        self.0.shrink_to_fit();
+    }
+
+    pub fn extend(&mut self, other: DeepSizes) {
+        self.0.extend(other.0);
+    }
+}
+
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +221,7 @@ impl Tree {
         seq: u64,
         result: Result<Vec<Entry>, String>,
         sort: &SortSpec,
-        sizes: &HashMap<PathBuf, u64>,
+        sizes: &DeepSizes,
     ) -> bool {
         // 世代が違う（捨てた番号）・後から頼んだ読み込みがある・もうフォルダでない、なら捨てる。
         if id >= self.nodes.len()
@@ -231,7 +270,7 @@ impl Tree {
                 n.mode = e.mode;
                 n.uid = e.uid;
                 n.gid = e.gid;
-                if let Some(&d) = sizes.get(&e.path) {
+                if let Some(d) = sizes.get(&e.path) {
                     n.deep_size = Some(d);
                 }
                 n.path = e.path;
@@ -247,7 +286,7 @@ impl Tree {
                 }
                 kids.push(k);
             } else {
-                let deep_size = sizes.get(&e.path).copied();
+                let deep_size = sizes.get(&e.path);
                 let node = Node {
                     name: e.name,
                     path: e.path,
@@ -293,12 +332,12 @@ impl Tree {
     }
 
     /// 計算した合計の大きさを、ツリーの中のフォルダに入れる。何か変わったら true。
-    pub fn set_deep_sizes(&mut self, sizes: &HashMap<PathBuf, u64>) -> bool {
+    pub fn set_deep_sizes(&mut self, sizes: &DeepSizes) -> bool {
         let mut changed = false;
         for n in &mut self.nodes {
             if n.generation != 0
                 && n.is_dir_like()
-                && let Some(&d) = sizes.get(&n.path)
+                && let Some(d) = sizes.get(&n.path)
                 && n.deep_size != Some(d)
             {
                 n.deep_size = Some(d);
@@ -375,6 +414,58 @@ impl Tree {
         }
         let root = self.root;
         self.nodes[root].expanded = true;
+    }
+
+    /// 開いていないフォルダが読んだ中身を放す（先読みの分も、たたんだ分も）。放したノードの数を返す。
+    /// `keep` に入っているフォルダと、下に開いたままのフォルダがあるフォルダ（開き具合を残すため）は放さない。
+    /// 開いていないフォルダの子は行にならないので、放しても画面は変わらない。
+    pub fn unload_closed(&mut self, keep: &HashSet<NodeId>) -> usize {
+        let mut drop = Vec::new();
+        for id in self.expanded_under(self.root) {
+            let Children::Loaded(kids) = &self.nodes[id].children else { continue };
+            for &k in kids {
+                let n = &self.nodes[k];
+                if !n.expanded
+                    && matches!(n.children, Children::Loaded(_))
+                    && !keep.contains(&k)
+                    && !self.has_expanded_below(k)
+                {
+                    drop.push(k);
+                }
+            }
+        }
+        let before = self.free.len();
+        for &k in &drop {
+            if let Children::Loaded(kids) = std::mem::replace(&mut self.nodes[k].children, Children::NotLoaded) {
+                for g in kids {
+                    self.free_subtree(g);
+                }
+            }
+            // 前に数えた項目の数は古いかもしれないので、次に見えたときに数え直す。
+            let n = &mut self.nodes[k];
+            n.count = None;
+            n.count_asked = false;
+        }
+        self.free.len() - before
+    }
+
+    /// `id` の下に、開いたフォルダがあるか（`id` 自身は見ない）。
+    fn has_expanded_below(&self, id: NodeId) -> bool {
+        let mut stack = vec![id];
+        while let Some(n) = stack.pop() {
+            if let Children::Loaded(kids) = &self.nodes[n].children {
+                for &k in kids {
+                    if self.nodes[k].expanded {
+                        return true;
+                    }
+                    // 読み込んだフォルダだけをたどる（ファイルは積まない）。
+                    if matches!(self.nodes[k].children, Children::Loaded(_)) {
+                        stack.push(k);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// `id` と、その下で開いているディレクトリの一覧（読み直しに使う）。
@@ -524,10 +615,86 @@ mod bench {
         let generation = tree.get(root).generation;
         let seq = tree.begin_listing(root);
         let t = Instant::now();
-        tree.apply_listing(root, generation, seq, Ok(entries), &SortSpec::default(), &HashMap::new());
+        tree.apply_listing(root, generation, seq, Ok(entries), &SortSpec::default(), &DeepSizes::default());
         eprintln!("取り込みと並べ替え: {:?}", t.elapsed());
         let t = Instant::now();
         let rows = tree.flatten(false, None);
         eprintln!("行の作成 {} 行: {:?}", rows.len(), t.elapsed());
+    }
+
+    #[test]
+    fn deep_sizes_by_path() {
+        let mut d = DeepSizes::default();
+        d.insert(Path::new("/a/b"), 10);
+        d.insert(Path::new("/a/c"), 20);
+        assert_eq!(d.get(Path::new("/a/b")), Some(10));
+        assert_eq!(d.get(Path::new("/a/c")), Some(20));
+        assert_eq!(d.get(Path::new("/a")), None);
+        // 同じパスなら書き方が違っても同じ（Path の比べ方と同じ）。
+        assert_eq!(d.get(Path::new("/a//b/")), Some(10));
+        d.clear();
+        assert!(d.is_empty());
+    }
+
+    /// 本物のフォルダを読んで、ツリーに入れる（試験用）。
+    fn load(tree: &mut Tree, id: NodeId) {
+        let dir = tree.get(id).path.clone();
+        let entries: Vec<Entry> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| crate::loader::entry_for(&e.path(), e.file_name().to_string_lossy().into_owned()))
+            .collect();
+        let generation = tree.get(id).generation;
+        let seq = tree.begin_listing(id);
+        tree.apply_listing(id, generation, seq, Ok(entries), &SortSpec::default(), &DeepSizes::default());
+    }
+
+    fn child(tree: &Tree, id: NodeId, name: &str) -> NodeId {
+        match &tree.get(id).children {
+            Children::Loaded(k) => *k.iter().find(|&&k| tree.get(k).name == name).unwrap(),
+            _ => panic!("not loaded"),
+        }
+    }
+
+    #[test]
+    fn unload_closed_folders() {
+        let d = std::env::temp_dir().join(format!("kozues-tree-test-{}", std::process::id()));
+        for sub in ["a/a1", "b/b1/b2", "c", "e/e1"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        std::fs::write(d.join("c/f"), "").unwrap();
+        let mut t = Tree::new(&d);
+        let root = t.root;
+        load(&mut t, root);
+        let (a, b, c, e) = (child(&t, root, "a"), child(&t, root, "b"), child(&t, root, "c"), child(&t, root, "e"));
+        // a は先読みしただけ。b はたたんだが、中の b1 は開いたまま。c は先読みで、keep に入れる。e は開いている。
+        load(&mut t, a);
+        load(&mut t, b);
+        let b1 = child(&t, b, "b1");
+        load(&mut t, b1);
+        t.get_mut(b1).expanded = true;
+        load(&mut t, c);
+        load(&mut t, e);
+        t.get_mut(e).expanded = true;
+        let e1 = child(&t, e, "e1");
+        load(&mut t, e1);
+        let rows_before = t.flatten(false, None).len();
+
+        let keep: HashSet<NodeId> = [c].into_iter().collect();
+        t.get_mut(a).count = Some(Some(1));
+        t.get_mut(a).count_asked = true;
+        assert_eq!(t.unload_closed(&keep), 1, "放したノードは a の中の a1 だけ（e1 は空）");
+        assert_eq!(t.get(a).count, None, "前に数えた数は捨てる");
+        assert!(!t.get(a).count_asked);
+        assert!(matches!(t.get(a).children, Children::NotLoaded));
+        assert!(matches!(t.get(e1).children, Children::NotLoaded));
+        assert!(matches!(t.get(b).children, Children::Loaded(_)), "下に開いたフォルダがあるので残す");
+        assert!(matches!(t.get(c).children, Children::Loaded(_)), "keep に入っている");
+        assert!(matches!(t.get(e).children, Children::Loaded(_)), "開いている");
+        assert_eq!(t.flatten(false, None).len(), rows_before, "画面の行は変わらない");
+        // 放した番号は使い回される。読み直しもできる。
+        load(&mut t, a);
+        assert!(matches!(t.get(a).children, Children::Loaded(ref k) if k.len() == 1));
+        std::fs::remove_dir_all(&d).ok();
     }
 }

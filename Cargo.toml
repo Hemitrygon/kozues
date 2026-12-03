@@ -31,3 +31,9 @@ zstd = "0.14.5"
 liblzma = "0.4.9"
 ratatui-image = { version = "11.1", default-features = false, features = ["crossterm"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
+
+[profile.release]
+# 本体を小さくする（読み込まれる分のメモリも減る）。
+lto = true
+codegen-units = 1
+strip = true
